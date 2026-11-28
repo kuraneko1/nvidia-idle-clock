@@ -283,12 +283,26 @@ reload_systemd() {
     || warn "msg=\"systemctl reset-failed failed (harmless)\""
 }
 
-# Release the clock lock with -rgc for every GPU and verify the exit code;
-# the audit (#14) showed that a silent failure here leaves a GPU clamped at
-# 135MHz until the next reboot.
+# Release the clock locks nvidia-idle-clock may still hold, and only those.
+#
+# Rule: GPU <N> is reset with -rgc if and only if "$STATE_DIR/gpu<N>.locked"
+# still exists after every instance has been stopped. The daemon writes that
+# marker before each -lgc, refuses to clamp when it cannot write it, and
+# removes it only after a verified -rgc; every stop (the daemon's EXIT trap and
+# the unit's ExecStopPost --unlock) already released the GPUs whose marker is
+# gone. A marker left at this point is therefore exactly a clamp that a stop
+# could not release. A GPU without a marker is never touched: a lock on it
+# belongs to another tool or user, and resetting it would be the cross-tool
+# clobbering the daemon itself avoids (#20). Instance names are not used to
+# pick GPUs: a drop-in can point an instance at another GPU (Environment=GPU=),
+# and an instance that never clamped has nothing to release.
+#
+# The audit (#14) showed that a silent failure here leaves a GPU clamped at
+# 135MHz until the next reboot, so a failed -rgc still fails the uninstall. A
+# released GPU loses its marker, so a later reinstall does not reset it again.
 release_clocks() {
-  local gpus gpu
-  local -a failed=() released=()
+  local marker gpu
+  local -a gpus=() failed=()
 
   if [ "$KEEP_CLOCKS" -eq 1 ]; then
     info "msg=\"clock locks kept (--keep-clocks)\"" \
@@ -296,52 +310,78 @@ release_clocks() {
     return 0
   fi
 
-  if ! command -v nvidia-smi >/dev/null 2>&1; then
-    info "msg=\"nvidia-smi not found, no clock lock to release\""
+  # STATE_DIR is root-only (0700). As root that cannot hide a marker; for the
+  # unprivileged dry run it only means the plan cannot name the GPUs.
+  if [ -d "$STATE_DIR" ] && { [ ! -r "$STATE_DIR" ] || [ ! -x "$STATE_DIR" ]; }; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      info 'msg="would release the GPUs that still carry a state marker after the stop"' \
+        "dir=\"$STATE_DIR\"" 'note="the directory is root-only; run the dry run with sudo to list them"'
+      return 0
+    fi
+    error 'msg="could not read the state directory, so the clock locks nvidia-idle-clock left are unknown"' \
+      "dir=\"$STATE_DIR\"" "hint=\"for each gpu<N>.locked in $STATE_DIR: sudo nvidia-smi -i <N> -rgc\""
+    FAIL=1
     return 0
   fi
 
-  if [ "$DRY_RUN" -eq 1 ]; then
-    gpus="$(nvidia-smi --query-gpu=index --format=csv,noheader,nounits 2>/dev/null || true)"
-    gpus="${gpus//[[:space:]]/ }"
-    if [ -z "${gpus// /}" ]; then
-      info "msg=\"would query the GPUs and release every clock lock\""
+  for marker in "$STATE_DIR"/gpu*.locked; do
+    [ -f "$marker" ] || continue
+    gpu="${marker##*/gpu}"
+    gpu="${gpu%.locked}"
+    case "$gpu" in
+      ''|*[!0-9]*)
+        warn 'msg="ignoring a state file that is not a GPU marker"' "path=\"$marker\""
+        continue
+        ;;
+    esac
+    gpus+=("$gpu")
+  done
+
+  if [ "${#gpus[@]}" -eq 0 ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      info 'msg="no state marker, no -rgc planned"' \
+        "dir=\"$STATE_DIR\"" 'note="GPUs nvidia-idle-clock did not clamp are left alone"'
     else
-      for gpu in $gpus; do
-        info 'msg="would release clock lock"' "gpu=\"$gpu\""
-      done
+      info 'msg="no clock lock left to release"' 'reason="no state marker after the stop"' \
+        "dir=\"$STATE_DIR\"" 'note="GPUs nvidia-idle-clock did not clamp are left alone"'
     fi
     return 0
   fi
 
-  if ! gpus="$(nvidia-smi --query-gpu=index --format=csv,noheader,nounits 2>/dev/null)"; then
-    error "msg=\"could not enumerate GPUs with nvidia-smi\" hint=\"release the locks by hand: sudo nvidia-smi -i <N> -rgc\""
-    FAIL=1
+  if [ "$DRY_RUN" -eq 1 ]; then
+    # Nothing was stopped, so these markers may still belong to running
+    # instances whose stop releases them first.
+    for gpu in "${gpus[@]}"; do
+      info 'msg="would release clock lock"' "gpu=\"$gpu\"" 'reason="state marker"' \
+        'note="only if the marker is still there after the stop"'
+    done
     return 0
   fi
-  gpus="${gpus//[[:space:]]/ }"
-  if [ -z "${gpus// /}" ]; then
-    error "msg=\"nvidia-smi reported no GPU; cannot verify that the clock locks were released\" hint=\"sudo nvidia-smi -i <N> -rgc\""
+
+  if ! command -v nvidia-smi >/dev/null 2>&1; then
+    error 'msg="nvidia-smi not found; cannot release the clock locks nvidia-idle-clock left"' \
+      "gpus=\"${gpus[*]}\"" "hint=\"reboot, or run sudo nvidia-smi -i <N> -rgc for each GPU\""
     FAIL=1
     return 0
   fi
 
-  for gpu in $gpus; do
-    if nvidia-smi -i "$gpu" -rgc >/dev/null 2>&1; then
-      info 'msg="clock lock released"' "gpu=\"$gpu\""
-      released+=("$gpu")
-    else
+  for gpu in "${gpus[@]}"; do
+    marker="$STATE_DIR/gpu$gpu.locked"
+    if ! nvidia-smi -i "$gpu" -rgc >/dev/null 2>&1; then
       error 'msg="could not release the clock lock"' "gpu=\"$gpu\"" "hint=\"sudo nvidia-smi -i $gpu -rgc\""
       failed+=("$gpu")
+      FAIL=1
+      continue
+    fi
+    info 'msg="clock lock released"' "gpu=\"$gpu\"" 'reason="state marker"'
+    if ! rm -f -- "$marker"; then
+      error 'msg="could not remove the state marker"' "path=\"$marker\"" "hint=\"sudo rm -f $marker\""
       FAIL=1
     fi
   done
 
   if [ "${#failed[@]}" -gt 0 ]; then
     warn "msg=\"clocks still locked\" gpus=\"${failed[*]}\""
-  elif [ "${#released[@]}" -eq 0 ]; then
-    error "msg=\"no GPU was released\""
-    FAIL=1
   fi
 }
 
