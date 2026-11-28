@@ -199,6 +199,56 @@ start_daemon() { # [NAME=VALUE ...]
   fi
 }
 
+# Signal state of one process from /proc/<pid>/status, decoded for SIGTERM
+# (signal 15, bit 14 of each mask): whether it is pending, blocked, ignored or
+# caught (a trap is installed).
+watchdog_sigterm_state() { # pid -> "pending=0 blocked=0 ignored=0 caught=1"
+  local line key mask out=""
+  while IFS= read -r line; do
+    key="${line%%:*}"
+    case "$key" in
+      SigPnd | ShdPnd | SigBlk | SigIgn | SigCgt) ;;
+      *) continue ;;
+    esac
+    mask="${line##*[[:space:]]}"
+    case "$mask" in '' | *[!0-9a-fA-F]*) continue ;; esac
+    out+=" $key=$(( (16#$mask >> 14) & 1 ))"
+  done < "/proc/$1/status" 2>/dev/null
+  printf '%s' "${out# }"
+}
+
+# Evidence for a daemon that did not exit after SIGTERM: this has only been seen
+# on a CI runner (rc 137 in "a start with a stale marker exits 0", never
+# reproduced locally), and a bare rc 137 says nothing about where it was stuck.
+# Everything goes to stderr, so it lands in the CI log next to the failure.
+watchdog_report() { # daemon-pid pgid
+  local pid="$1" pgid="${2:-$1}" p stat wchan
+  local -a f=()
+  {
+    printf 'watchdog: pid %s still running 10 s after SIGTERM, killing group %s\n' "$pid" "$pgid"
+    for p in /proc/[0-9]*; do
+      p="${p#/proc/}"
+      stat=""
+      { IFS= read -r stat < "/proc/$p/stat"; } 2>/dev/null || continue
+      # Fields after the command name, which is in parentheses and may contain
+      # blanks: state, ppid, pgrp, ...
+      read -r -a f <<< "${stat##*) }"
+      [ "${f[2]:-}" = "$pgid" ] || continue
+      wchan=""
+      { IFS= read -r wchan < "/proc/$p/wchan"; } 2>/dev/null || true
+      printf 'watchdog:   pid=%s ppid=%s state=%s wchan=%s sigterm[%s] cmd=%s\n' "$p" \
+        "${f[1]:-?}" "${f[0]:-?}" "${wchan:-?}" "$(watchdog_sigterm_state "$p")" \
+        "$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | cut -c1-160)"
+    done
+    printf 'watchdog: last daemon output (%s):\n' "$OUT"
+    tail -n 8 "$OUT" 2>/dev/null | sed 's/^/watchdog:   /'
+    printf 'watchdog: last daemon stderr:\n'
+    tail -n 4 "$ERR" 2>/dev/null | sed 's/^/watchdog:   /'
+    printf 'watchdog: last nvidia-smi calls:\n'
+    tail -n 6 "$ARGV" 2>/dev/null | sed 's/^/watchdog:   /'
+  } >&2
+}
+
 # Background watchdog for one daemon: if the daemon has not exited after 10 s,
 # kill its whole process group. It only ever touches the PID/PGID it was started
 # with, it re-checks the command line (so a recycled PID is never killed), and
@@ -213,6 +263,7 @@ watchdog_kill() { # daemon-pid pgid flag script
   if ! tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -qF -- "$4"; then
     return 0
   fi
+  watchdog_report "$1" "$2"
   if [ -n "$2" ]; then
     kill -KILL -- "-$2" 2>/dev/null || true
   else
