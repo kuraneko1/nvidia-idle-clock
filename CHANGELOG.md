@@ -21,6 +21,15 @@ and this project adheres to
   release". `--dry-run` lists the marked GPUs instead of every GPU. The manual uninstall recipe in
   the reference follows the same rule.
 
+### Fixed
+
+- **installer:** after a daemon or unit change, `install.sh` now try-restarts every active
+  `nvidia-idle-clock@*.service`, not only the instances of the GPUs passed in this run.
+  `sudo ./install.sh 0` used to leave a running `nvidia-idle-clock@1.service` on the old code
+  without saying so. Such an instance is restarted only, never enabled, stopped or rolled back; a
+  failed restart fails the install like any other (#22), and if the instances cannot be listed
+  the installer warns instead.
+
 ## [0.2.4] - 2026-10-22
 
 Documentation release: the README now states its limits and its footguns up front. No code change.

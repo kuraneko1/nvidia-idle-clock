@@ -154,7 +154,24 @@ case "${1:-}" in
     esac
     ;;
   list-units)
+    [ -n "${FAKE_LIST_UNITS_FAIL:-}" ] && exit 1
+    # Like systemd, --state=active lists only the units that is-active above
+    # reports as active; without it every FAKE_UNITS entry is listed.
+    only_active=0
+    case " $* " in
+      *" --state=active "*) only_active=1 ;;
+    esac
     for u in ${FAKE_UNITS:-}; do
+      if [ "$only_active" -eq 1 ]; then
+        if [ -n "${SHIM_STATE_DIR:-}" ]; then
+          [ -e "$SHIM_STATE_DIR/active/$u" ] || continue
+        else
+          case " ${FAKE_ACTIVE_UNITS:-} " in
+            *" $u "*) ;;
+            *) continue ;;
+          esac
+        fi
+      fi
       printf '%s loaded active running test\n' "$u"
     done
     exit 0
@@ -751,6 +768,11 @@ if [ "$BWRAP_OK" -ne 1 ]; then
     "failed install rolls back" \
     "failed install restores the previous file" \
     "failed restart does not roll back" \
+    "upgrade restarts an active instance outside the GPU list" \
+    "dry-run plans the restart of an instance outside the GPU list" \
+    "failed restart of an instance outside the GPU list fails the install" \
+    "unlistable instances are warned about" \
+    "rollback leaves instances outside the GPU list alone" \
     "unchanged payload does not restart" \
     "rollback leaves a pre-existing instance alone" \
     "rollback undoes only the new enable" \
@@ -970,12 +992,88 @@ export FAKE_RESTART_FAIL_UNIT="nvidia-idle-clock@0.service"'
     "failed try-restart keeps the new daemon installed"
   assert_not_contains "$LOG" "systemctl disable --now" "failed try-restart does not roll back"
 
-  # #22: with an identical payload there is nothing to restart.
+  # #22: every active instance runs the one installed daemon, so a changed
+  # payload restarts an instance outside this run's GPU list too ("install.sh
+  # 0" next to a running @1). @2 is loaded but not active: try-restart would
+  # be a no-op, and it is not even attempted. Neither is enabled or stopped.
+  new_sandbox upgrade-other
+  printf '#!/bin/sh\n# old version\nexit 0\n' >"$SB/usr_local_sbin/nvidia-idle-clock"
+  chmod 0755 "$SB/usr_local_sbin/nvidia-idle-clock"
+  write_inner_install "$SB/out/inner.sh" "0" \
+    'export FAKE_UNITS="nvidia-idle-clock@0.service nvidia-idle-clock@1.service nvidia-idle-clock@2.service"
+export FAKE_ACTIVE_UNITS="nvidia-idle-clock@0.service nvidia-idle-clock@1.service"'
+  run_in_sandbox "$SB" "$SB/out/inner.sh"
+  LOG="$(bwrap_log)"
+  assert_rc 0 "upgrade with an instance outside the GPU list exits 0"
+  assert_contains "$OUT" 'other active instances share the daemon" units="nvidia-idle-clock@1.service"' \
+    "the active instance outside the GPU list is captured"
+  assert_contains "$LOG" "systemctl try-restart nvidia-idle-clock@0.service" "the selected instance is try-restarted"
+  assert_contains "$LOG" "systemctl try-restart nvidia-idle-clock@1.service" \
+    "an active instance outside the GPU list is try-restarted"
+  assert_contains "$OUT" "not in this run's GPU list" "the extra restart is explained"
+  assert_not_contains "$LOG" "try-restart nvidia-idle-clock@2.service" "an inactive instance is not restarted"
+  assert_not_contains "$LOG" "enable --now nvidia-idle-clock@1.service" "the instance outside the GPU list is not enabled"
+  assert_not_contains "$LOG" "disable --now nvidia-idle-clock@1.service" "the instance outside the GPU list is not stopped"
+
+  new_sandbox upgrade-other-dry
+  printf '#!/bin/sh\n# old version\nexit 0\n' >"$SB/usr_local_sbin/nvidia-idle-clock"
+  chmod 0755 "$SB/usr_local_sbin/nvidia-idle-clock"
+  write_inner_install "$SB/out/inner.sh" "--dry-run 0" \
+    'export FAKE_UNITS="nvidia-idle-clock@0.service nvidia-idle-clock@1.service"
+export FAKE_ACTIVE_UNITS="nvidia-idle-clock@1.service"'
+  run_in_sandbox "$SB" "$SB/out/inner.sh"
+  LOG="$(bwrap_log)"
+  assert_rc 0 "dry-run with an instance outside the GPU list exits 0"
+  assert_contains "$OUT" 'would restart" unit="nvidia-idle-clock@1.service' \
+    "dry-run plans the restart of an instance outside the GPU list"
+  assert_not_contains "$LOG" "try-restart" "dry-run restarts nothing"
+
+  new_sandbox upgrade-other-fail
+  printf '#!/bin/sh\n# old version\nexit 0\n' >"$SB/usr_local_sbin/nvidia-idle-clock"
+  chmod 0755 "$SB/usr_local_sbin/nvidia-idle-clock"
+  write_inner_install "$SB/out/inner.sh" "0" \
+    'export FAKE_UNITS="nvidia-idle-clock@1.service"
+export FAKE_ACTIVE_UNITS="nvidia-idle-clock@1.service"
+export FAKE_RESTART_FAIL_UNIT="nvidia-idle-clock@1.service"'
+  run_in_sandbox "$SB" "$SB/out/inner.sh"
+  LOG="$(bwrap_log)"
+  assert_nonzero_rc "failed restart of an instance outside the GPU list fails the install"
+  assert_contains "$ERR" 'still running the old code" unit="nvidia-idle-clock@1.service' \
+    "the instance left on the old code is named"
+  assert_not_contains "$LOG" "systemctl disable --now" "a failed extra restart does not roll back"
+
+  # Without the list the installer cannot know about such an instance: say so
+  # instead of implying that everything runs the new code.
+  new_sandbox upgrade-other-unknown
+  printf '#!/bin/sh\n# old version\nexit 0\n' >"$SB/usr_local_sbin/nvidia-idle-clock"
+  chmod 0755 "$SB/usr_local_sbin/nvidia-idle-clock"
+  write_inner_install "$SB/out/inner.sh" "0" 'export FAKE_LIST_UNITS_FAIL=1'
+  run_in_sandbox "$SB" "$SB/out/inner.sh"
+  assert_rc 0 "an unlistable instance set does not fail the install"
+  assert_contains "$ERR" "could not list the other active instances" "unlistable instances are warned about"
+
+  # #46: rollback only undoes this run. An active instance outside the GPU
+  # list is neither stopped, disabled nor restarted when the install fails.
+  new_sandbox rollback-other
+  write_inner_install "$SB/out/inner.sh" "0" \
+    'export FAKE_UNITS="nvidia-idle-clock@1.service"
+export FAKE_ACTIVE_UNITS="nvidia-idle-clock@1.service"
+export FAKE_ENABLE_FAIL_UNIT="nvidia-idle-clock@0.service"'
+  run_in_sandbox "$SB" "$SB/out/inner.sh"
+  LOG="$(bwrap_log)"
+  assert_nonzero_rc "failed enable next to an instance outside the GPU list exits non-zero"
+  assert_contains "$ERR" "rolling back" "the rollback next to an instance outside the GPU list is announced"
+  assert_not_contains "$LOG" "nvidia-idle-clock@1.service" \
+    "rollback leaves instances outside the GPU list alone"
+
+  # #22: with an identical payload there is nothing to restart, not even an
+  # active instance outside this run's GPU list.
   new_sandbox unchanged
   cp -p "$ROOT_DIR/nvidia-idle-clock" "$SB/usr_local_sbin/nvidia-idle-clock"
   cp -p "$ROOT_DIR/nvidia-idle-clock@.service" "$SB/etc_systemd/nvidia-idle-clock@.service"
   write_inner_install "$SB/out/inner.sh" "0" \
-    'export FAKE_ACTIVE_UNITS="nvidia-idle-clock@0.service"'
+    'export FAKE_ACTIVE_UNITS="nvidia-idle-clock@0.service nvidia-idle-clock@1.service"
+export FAKE_UNITS="nvidia-idle-clock@0.service nvidia-idle-clock@1.service"'
   run_in_sandbox "$SB" "$SB/out/inner.sh"
   LOG="$(bwrap_log)"
   assert_rc 0 "reinstall with identical payload exits 0"

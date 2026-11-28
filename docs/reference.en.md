@@ -230,8 +230,10 @@ backup (`<path>.bak.<YYYYMMDDTHHMMSS>`).
 - Replacing an existing file always leaves a `.bak.<timestamp>` copy (a second install within the
   same second adds the PID).
 - Instances that were already active are switched to the new code with `systemctl try-restart`
-  only when the payload changed. A failed restart is reported with exit 1 but the installed units
-  are kept.
+  only when the payload changed. This covers every active `nvidia-idle-clock@*.service`, including
+  one outside this run's GPU list (`sudo ./install.sh 0` also restarts a running `@1`), because all
+  instances run the one installed daemon; such an instance is never enabled, stopped or rolled back.
+  A failed restart is reported with exit 1 but the installed units are kept.
 - A checkout used for a root install must be owned by root or by the user running sudo, must not
   be world writable, and must not be group writable through a shared group; otherwise it is
   refused without `--force` (nothing is written).
