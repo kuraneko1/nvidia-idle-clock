@@ -222,6 +222,17 @@ systemd の動作、ソースファイルの存在を確認し、引数エラー
 ファイルを削除し、置き換えたファイルをタイムスタンプ付きバックアップ
 (`<path>.bak.<YYYYMMDDTHHMMSS>`) から復元する。
 
+- 引数なしのときは検出した全 GPU を使うが、**画面を表示している GPU** (`display_active=Enabled`) は
+  `level=warn msg="skipped GPU with an active display"` を出して除外する。含めたい場合は明示的に
+  指定する (クランプ中はデスクトップが重くなり得る旨の警告が出る)。全 GPU が画面表示中なら
+  インストールを止め、明示的な指定を求める。
+- インストールした各インスタンスは
+  `/etc/systemd/system/nvidia-idle-clock@<N>.service.d/00-gpu-uuid.conf`
+  (`Environment=GPU=GPU-...`) で **GPU の UUID に固定**する。列挙順が変わっても `@<N>` が別の
+  カードに移らず、そのカードが無くなった場合は別のカードをクランプせずに失敗する。drop-in で既に
+  `GPU=` を設定しているインスタンスは固定しない。カードを交換したらその GPU について
+  `install.sh` を再実行して固定し直す (古い固定は systemd が読まない
+  `00-gpu-uuid.conf.bak.<タイムスタンプ>` として残る)。
 - 既存ファイルを置き換えるときは必ず `.bak.<timestamp>` を残す (同じ秒に 2 回実行した
   場合は PID を足す)。
 - 稼働中だったインスタンスは、ペイロードが変わったときだけ `systemctl try-restart` で
@@ -304,6 +315,10 @@ Environment=IDLE_SECONDS=120
 ```bash
 sudo systemctl restart nvidia-idle-clock@0.service
 ```
+
+`install.sh` は各インスタンスを `00-gpu-uuid.conf` で GPU の UUID に固定する。この drop-in は最初に
+読まれるので、`override.conf` (`systemctl edit` が書くファイル) の `GPU=` が優先される。
+`GPU=` を設定した drop-in が既にあるインスタンスには、インストーラは固定を追加しない。
 
 **`GPU=` に既存インスタンスと同じ GPU を指定しないこと。** 対象 GPU は `flock` で排他され、
 2 つ目のインスタンスは `level=error msg="gpu already managed"` を出して **exit 3** で終了する
