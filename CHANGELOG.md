@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **z170 guard:** after another GPU fell off the bus (Xid 79), the UUID-scoped identity lookup of
+  the healthy card failed too, and the guard refused to release its clamp, so the card stayed at
+  135 MHz until reboot (observed 2026-11-23). When that lookup fails, the guard now confirms the
+  card from the full enumeration (exactly one row with the approved UUID, model and PCI device ID)
+  and lets only releases and queries through, addressed by PCI bus ID; new clamps stay refused.
+  Not yet exercised during a real Xid 79.
+- **docs:** `docs/z170-v100.ja.md` records the `ExecCondition=` that the host's
+  `nvidia-idle-clock@1` drop-in uses to skip the PG500-216 for a boot in which it does not
+  enumerate, and the Xid 79 incident.
+- **ci:** the z170 guard's unit tests run in CI.
+
 ## [0.2.4] - 2026-10-22
 
 Documentation release: the README now states its limits and its footguns up front. No code change.
