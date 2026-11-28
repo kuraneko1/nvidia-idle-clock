@@ -44,6 +44,10 @@ declare -a REPLACED=()
 declare -a ENABLED=()
 declare -a PRE_ACTIVE=()
 declare -a PRE_ENABLED=()
+# Active instances outside this run's GPU list, and whether listing them
+# failed. They run the same daemon, so a payload change restarts them too.
+declare -a OTHER_ACTIVE=()
+OTHER_ACTIVE_UNKNOWN=0
 
 # --- output ---------------------------------------------------------------
 # Stable key=value records, so logs stay greppable (see issue #31).
@@ -647,10 +651,18 @@ daemon_reload() {
 # a pre-existing enabled+active instance must survive a failed install.
 # The legacy non-template unit is snapshotted too: remove_legacy_unit stops
 # and disables it, so a rollback has to bring it back as well.
+#
+# Every other active nvidia-idle-clock@*.service is recorded in OTHER_ACTIVE.
+# All instances run the one installed daemon and template, so "install.sh 0"
+# with a changed payload would otherwise leave a running @1 on the old code
+# without a word. They are kept out of PRE_ACTIVE on purpose: rollback() only
+# deals with the units of this run, and these are never stopped or disabled.
 capture_unit_state() {
-  local gpu unit legacy_load_state
+  local gpu unit legacy_load_state list line
+  local -a targets=()
   for gpu in ${GPUS[@]+"${GPUS[@]}"}; do
     unit="$(unit_name "$gpu")"
+    targets+=("$unit")
     if systemctl is-active --quiet "$unit" 2>/dev/null; then
       PRE_ACTIVE+=("$unit")
     fi
@@ -676,6 +688,23 @@ capture_unit_state() {
   fi
   if [ "${#PRE_ENABLED[@]}" -gt 0 ]; then
     info "msg=\"instances already enabled before this run\" units=\"${PRE_ENABLED[*]}\""
+  fi
+
+  if list="$(systemctl list-units --state=active --plain --no-legend 'nvidia-idle-clock@*.service' 2>/dev/null)"; then
+    while IFS= read -r line; do
+      unit="${line%% *}"
+      [ -n "$unit" ] || continue
+      if in_list "$unit" ${targets[@]+"${targets[@]}"}; then
+        continue
+      fi
+      OTHER_ACTIVE+=("$unit")
+    done <<<"$list"
+  else
+    OTHER_ACTIVE_UNKNOWN=1
+  fi
+  if [ "${#OTHER_ACTIVE[@]}" -gt 0 ]; then
+    info "msg=\"other active instances share the daemon\" units=\"${OTHER_ACTIVE[*]}\"" \
+      "note=\"restarted as well if the payload changes\""
   fi
 }
 
@@ -723,10 +752,17 @@ verify_installed() {
 }
 
 # Restart the instances that were already running, so "git pull && sudo
-# ./install.sh" really executes the new code (#22).
+# ./install.sh" really executes the new code (#22). That includes active
+# instances outside this run's GPU list (OTHER_ACTIVE): they run the same
+# daemon. try-restart never starts a stopped unit, and a restart releases only
+# the clamps that instance made itself, so no other GPU is touched.
 restart_upgraded() {
-  local unit
-  if [ "${#PRE_ACTIVE[@]}" -eq 0 ]; then
+  local unit note
+  if [ "$PAYLOAD_CHANGED" -eq 1 ] && [ "$OTHER_ACTIVE_UNKNOWN" -eq 1 ]; then
+    warn "msg=\"could not list the other active instances; one outside this run's GPU list may still run the old code\"" \
+      "hint=\"systemctl list-units 'nvidia-idle-clock@*'; systemctl try-restart <unit>\""
+  fi
+  if [ "${#PRE_ACTIVE[@]}" -eq 0 ] && [ "${#OTHER_ACTIVE[@]}" -eq 0 ]; then
     info "msg=\"no already-active instance to restart\""
     return 0
   fi
@@ -734,13 +770,17 @@ restart_upgraded() {
     info "msg=\"payload unchanged, active instances were left running\""
     return 0
   fi
-  for unit in "${PRE_ACTIVE[@]}"; do
+  for unit in ${PRE_ACTIVE[@]+"${PRE_ACTIVE[@]}"} ${OTHER_ACTIVE[@]+"${OTHER_ACTIVE[@]}"}; do
+    note=""
+    if in_list "$unit" ${OTHER_ACTIVE[@]+"${OTHER_ACTIVE[@]}"}; then
+      note=" note=\"not in this run's GPU list; it runs the same daemon\""
+    fi
     if [ "$DRY_RUN" -eq 1 ]; then
-      info "msg=\"would restart\" unit=\"$unit\""
+      info "msg=\"would restart\" unit=\"$unit\"$note"
       continue
     fi
     if systemctl try-restart "$unit"; then
-      info "msg=\"restarted to load the new code\" unit=\"$unit\""
+      info "msg=\"restarted to load the new code\" unit=\"$unit\"$note"
     else
       error "msg=\"could not restart instance, it is still running the old code\" unit=\"$unit\" hint=\"systemctl restart $unit\""
       RESTART_FAILED=1

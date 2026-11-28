@@ -8,8 +8,27 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- **uninstaller:** `uninstall.sh` no longer runs `nvidia-smi -rgc` on every GPU. After stopping
+  the units it resets only the GPUs whose `${STATE_DIR:-/run/nvidia-idle-clock}/gpu<N>.locked`
+  marker is still there, i.e. clamps that the daemon's stop path and `ExecStopPost --unlock` could
+  not release, and it removes each marker it released. A GPU without a marker is never reset, so a
+  clock lock another tool or user set on a GPU nvidia-idle-clock never managed (for example GPU 1
+  after only `install.sh 0`) survives the uninstall. This is the daemon's own rule (#20) applied
+  to the uninstaller. `--keep-clocks` is unchanged, a failed `-rgc` still fails the uninstall,
+  and a leftover marker without `nvidia-smi` is now an error instead of "no clock lock to
+  release". `--dry-run` lists the marked GPUs instead of every GPU. The manual uninstall recipe in
+  the reference follows the same rule.
+
 ### Fixed
 
+- **installer:** after a daemon or unit change, `install.sh` now try-restarts every active
+  `nvidia-idle-clock@*.service`, not only the instances of the GPUs passed in this run.
+  `sudo ./install.sh 0` used to leave a running `nvidia-idle-clock@1.service` on the old code
+  without saying so. Such an instance is restarted only, never enabled, stopped or rolled back; a
+  failed restart fails the install like any other (#22), and if the instances cannot be listed
+  the installer warns instead.
 - **z170 guard:** after another GPU fell off the bus (Xid 79), the UUID-scoped identity lookup of
   the healthy card failed too, and the guard refused to release its clamp, so the card stayed at
   135 MHz until reboot (observed 2026-11-23). When that lookup fails, the guard now confirms the
