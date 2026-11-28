@@ -426,10 +426,12 @@ check_source_tree() {
 # enabled before the run must stay enabled, and one that was already running
 # must be left running. Otherwise a failed ./install.sh on one GPU would stop
 # the healthy instance of another GPU.
+# The status to exit with is $? when called from a trap, or the argument.
 rollback() {
-  local rc=$?
+  local rc="${1:-$?}"
   local unit entry dst backup was_enabled was_active restore_failed=0
-  trap - ERR INT TERM
+  # Clearing EXIT too keeps the exit below from running the rollback again.
+  trap - ERR INT TERM EXIT
   set +e
   error "msg=\"install failed, rolling back\" rc=$rc"
 
@@ -547,6 +549,16 @@ rollback() {
   fi
   error "msg=\"rollback finished: the previous state was restored, nothing was installed\""
   exit "$rc"
+}
+
+# die() leaves through "exit", which never fires the ERR trap. Without this, a
+# die() after the first write (a unit destination that is not a regular file,
+# a checksum mismatch) would leave the half-finished install in place.
+rollback_on_exit() {
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    rollback "$rc"
+  fi
 }
 
 # --- install steps --------------------------------------------------------
@@ -825,8 +837,13 @@ main() {
 
   info "msg=\"install plan\" version=\"$INSTALLER_VERSION\" gpus=\"${GPUS[*]}\" dry_run=$DRY_RUN force=$FORCE"
 
-  # From here on the system is modified: a failure triggers rollback.
+  # From here on the system is modified: a failure triggers rollback. A real
+  # run also rolls back on any non-zero exit, so die() is covered; --dry-run
+  # writes nothing and has nothing to undo.
   trap 'rollback' ERR INT TERM
+  if [ "$DRY_RUN" -eq 0 ]; then
+    trap 'rollback_on_exit' EXIT
+  fi
 
   # Snapshot the unit state first (read-only), so rollback knows which units
   # it may stop/disable and which ones were already running (#46).
@@ -841,7 +858,7 @@ main() {
 
   # The installation itself is complete and consistent: stop undoing it. A
   # failed restart below is reported but must not remove working units.
-  trap - ERR INT TERM
+  trap - ERR INT TERM EXIT
 
   restart_upgraded
   print_status

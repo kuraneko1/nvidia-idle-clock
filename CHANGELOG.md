@@ -29,6 +29,16 @@ and this project adheres to
   without saying so. Such an instance is restarted only, never enabled, stopped or rolled back; a
   failed restart fails the install like any other (#22), and if the instances cannot be listed
   the installer warns instead.
+- **z170 guard:** after another GPU fell off the bus (Xid 79), the UUID-scoped identity lookup of
+  the healthy card failed too, and the guard refused to release its clamp, so the card stayed at
+  135 MHz until reboot (observed 2026-11-23). When that lookup fails, the guard now confirms the
+  card from the full enumeration (exactly one row with the approved UUID, model and PCI device ID)
+  and lets only releases and queries through, addressed by PCI bus ID; new clamps stay refused.
+  Not yet exercised during a real Xid 79.
+- **docs:** `docs/z170-v100.ja.md` records the `ExecCondition=` that the host's
+  `nvidia-idle-clock@1` drop-in uses to skip the PG500-216 for a boot in which it does not
+  enumerate, and the Xid 79 incident.
+- **ci:** the z170 guard's unit tests run in CI.
 - **daemon:** numeric knobs with leading zeros are now used as the decimal number that was
   written. Validation accepted them, but bash arithmetic read them as octal: `IDLE_SECONDS=09`
   passed `--dry-run` and then exited 1 on the first sample right after `msg="started"`, with no
@@ -37,6 +47,11 @@ and this project adheres to
   `UTIL_THRESHOLD` and `SKIP_IF_LOW` (where `01` silently disabled the skip) are normalized the
   same way, and `--dry-run` and the start line show the normalized value. Existing drop-ins such
   as `IDLE_SECONDS=030` keep working and now mean 30 s.
+- **installer:** a failure reported through `die()` after the first write now rolls back like any
+  other failure (#13). `exit` does not fire the ERR trap, so a unit destination that is not a
+  regular file (checked after the daemon was already replaced) or a checksum mismatch of the
+  installed daemon used to leave the new daemon and its `.bak.*` backup in place without rolling
+  back. Preflight errors and `--dry-run`, which write nothing, still exit 1/2 without a rollback.
 
 ## [0.2.4] - 2026-10-22
 
