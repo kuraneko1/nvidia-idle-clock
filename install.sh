@@ -23,7 +23,10 @@ DAEMON_DST="/usr/local/sbin/nvidia-idle-clock"
 # The configuration tool (#59) finds the daemon next to itself, so both live in
 # the same directory.
 CTL_DST="/usr/local/sbin/nvidia-idle-clockctl"
-UNIT_DST="/etc/systemd/system/nvidia-idle-clock@.service"
+UNIT_DIR="/etc/systemd/system"
+UNIT_DST="$UNIT_DIR/nvidia-idle-clock@.service"
+# Per-instance drop-in that binds an instance to the card it was installed for.
+PIN_DROPIN="00-gpu-uuid.conf"
 LEGACY_UNIT="/etc/systemd/system/nvidia-idle-clock.service"
 LEGACY_UNIT_NAME="nvidia-idle-clock.service"
 # Shared with the daemon and uninstall.sh. Only the keep-clocks marker inside
@@ -52,6 +55,16 @@ declare -a PRE_ENABLED=()
 # failed. They run the same daemon, so a payload change restarts them too.
 declare -a OTHER_ACTIVE=()
 OTHER_ACTIVE_UNKNOWN=0
+declare -a CREATED_DIRS=()
+declare -A GPU_UUID_OF=()
+declare -A GPU_NAME_OF=()
+declare -A GPU_DISPLAY_OF=()
+# Content for stage_file when its source is "-". It is written to a temporary
+# file next to the destination (STAGE_TMP while it exists) and renamed into
+# place, so a read-only /tmp cannot break the install and readers never see a
+# partial file.
+STAGE_CONTENT=""
+STAGE_TMP=""
 
 # --- output ---------------------------------------------------------------
 # Stable key=value records, so logs stay greppable (see issue #31).
@@ -68,8 +81,14 @@ configuration tool to $CTL_DST, install the systemd template unit
 and enable one instance per GPU.
 
 A GPU argument is an nvidia-smi index ("0 1") or a GPU UUID ("GPU-<uuid>").
-UUIDs are validated and resolved to the matching index because the daemon
-addresses GPUs by index. With no GPU argument every detected GPU is used.
+UUIDs are validated and resolved to the matching index, which names the unit.
+With no GPU argument every detected GPU is used except one that drives a
+display; pass such a GPU explicitly to include it.
+
+Every installed instance is pinned to its GPU's UUID with the drop-in
+$UNIT_DIR/nvidia-idle-clock@<N>.service.d/$PIN_DROPIN, so a changed
+enumeration order cannot move it to another card. An instance whose drop-ins
+already set GPU= is left as it is.
 
 options:
   -h, --help       show this help and exit
@@ -306,6 +325,45 @@ index_for_mig() {
   return 1
 }
 
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+# UUID, product name and display state of every GPU. display_active is
+# "Enabled" while a display is initialised on the GPU: that card drives a
+# desktop, and an idle clamp would make it sluggish. Without this information
+# nothing is pinned and nothing is skipped, which is the old behaviour.
+load_gpu_details() {
+  local out line idx rest uuid name disp
+  if ! out="$(nvidia-smi --query-gpu=index,uuid,name,display_active --format=csv,noheader,nounits 2>/dev/null)"; then
+    warn "msg=\"could not read GPU UUIDs and display state\" effect=\"instances are not pinned to a UUID and display GPUs are not skipped\""
+    return 0
+  fi
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    idx="$(trim "${line%%,*}")"
+    rest="${line#*,}"
+    uuid="$(trim "${rest%%,*}")"
+    rest="${rest#*,}"
+    disp="$(trim "${rest##*,}")"
+    name="$(trim "${rest%,*}")"
+    case "$idx" in
+      ''|*[!0-9]*) continue ;;
+    esac
+    GPU_UUID_OF[$idx]="$uuid"
+    GPU_NAME_OF[$idx]="$name"
+    GPU_DISPLAY_OF[$idx]="$disp"
+  done <<<"$out"
+}
+
+drives_display() { # index
+  local d="${GPU_DISPLAY_OF[$1]:-}"
+  [ "${d,,}" = "enabled" ]
+}
+
 load_gpu_indexes() {
   local line
   GPU_INDEXES=()
@@ -328,8 +386,17 @@ resolve_gpus() {
       die "no GPU detected (nvidia-smi --query-gpu=index returned nothing); pass an index explicitly"
     fi
     for token in ${GPU_INDEXES[@]+"${GPU_INDEXES[@]}"}; do
+      # "Every detected GPU" must not silently include the card that runs the
+      # desktop: it is not an idle compute GPU, and a clamp there is visible.
+      if drives_display "$token"; then
+        warn "msg=\"skipped GPU with an active display\" gpu=$token name=\"${GPU_NAME_OF[$token]:-}\" hint=\"pass it explicitly to include it: sudo ./install.sh $token\""
+        continue
+      fi
       GPUS+=("$token")
     done
+    if [ "${#GPUS[@]}" -eq 0 ]; then
+      die "every detected GPU drives a display; pass the GPUs to manage explicitly (nothing was written)"
+    fi
     return 0
   fi
 
@@ -360,6 +427,9 @@ resolve_gpus() {
       *)
         seen="$seen$resolved "
         GPUS+=("$resolved")
+        if drives_display "$resolved"; then
+          warn "msg=\"GPU drives a display\" gpu=$resolved name=\"${GPU_NAME_OF[$resolved]:-}\" note=\"it is clamped while it idles; the desktop may become sluggish\""
+        fi
         ;;
     esac
   done
@@ -503,6 +573,12 @@ rollback() {
     rm -f -- "$dst"
     warn "msg=\"removed newly created file\" path=\"$dst\""
   done
+  if [ -n "$STAGE_TMP" ]; then rm -f -- "$STAGE_TMP"; fi
+  for dst in ${CREATED_DIRS[@]+"${CREATED_DIRS[@]}"}; do
+    if rmdir -- "$dst" 2>/dev/null; then
+      warn "msg=\"removed newly created directory\" path=\"$dst\""
+    fi
+  done
 
   if [ "$SYSTEMD_TOUCHED" -eq 1 ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
@@ -573,6 +649,15 @@ rollback_on_exit() {
 }
 
 # --- install steps --------------------------------------------------------
+# A source of "-" stages $STAGE_CONTENT instead of a file.
+same_content() { # src dst
+  if [ "$1" = "-" ]; then
+    printf '%s' "$STAGE_CONTENT" | cmp -s -- - "$2"
+  else
+    cmp -s -- "$1" "$2"
+  fi
+}
+
 # The optional 4th argument says whether a change of this file changes what a
 # running instance executes (1, the default). The configuration tool passes 0:
 # a new nvidia-idle-clockctl alone is no reason to restart the daemons.
@@ -582,7 +667,7 @@ stage_file() {
     die "destination exists and is not a regular file: $dst"
   fi
 
-  if [ -f "$dst" ] && cmp -s -- "$src" "$dst"; then
+  if [ -f "$dst" ] && same_content "$src" "$dst"; then
     info "msg=\"unchanged\" dst=\"$dst\""
     if [ "$DRY_RUN" -eq 1 ]; then
       info "msg=\"would skip install\" dst=\"$dst\""
@@ -616,10 +701,82 @@ stage_file() {
 
   if [ "$DRY_RUN" -eq 1 ]; then
     info "msg=\"would install\" src=\"$src\" dst=\"$dst\" mode=\"$mode\" owner=\"root:root\""
+  elif [ "$src" = "-" ]; then
+    # Not `install /dev/stdin`: on the CI runner that failed with "No such
+    # file or directory" when it replaced an existing file.
+    STAGE_TMP="$(mktemp "$(dirname -- "$dst")/.$(basename -- "$dst").XXXXXX")"
+    printf '%s' "$STAGE_CONTENT" >"$STAGE_TMP"
+    chown root:root -- "$STAGE_TMP"
+    chmod "$mode" -- "$STAGE_TMP"
+    mv -f -- "$STAGE_TMP" "$dst"
+    STAGE_TMP=""
+    info "msg=\"installed\" src=\"generated\" dst=\"$dst\" mode=\"$mode\" owner=\"root:root\""
   else
     install -m "$mode" --owner=root --group=root -- "$src" "$dst"
     info "msg=\"installed\" src=\"$src\" dst=\"$dst\" mode=\"$mode\" owner=\"root:root\""
   fi
+}
+
+# True when a drop-in other than our own pin sets GPU= for this instance (or
+# for every instance through the template's drop-in directory). Such a choice
+# is the administrator's (another GPU, a UUID, a wrapper setup) and must win.
+dropin_sets_gpu() { # index
+  local f
+  for f in "$UNIT_DIR/nvidia-idle-clock@$1.service.d"/*.conf "$UNIT_DIR/nvidia-idle-clock@.service.d"/*.conf; do
+    [ -f "$f" ] || continue
+    if [ "$f" = "$UNIT_DIR/nvidia-idle-clock@$1.service.d/$PIN_DROPIN" ]; then continue; fi
+    if grep -qE '^[[:space:]]*Environment[[:space:]]*=(.*[[:space:]"])?"?GPU=' -- "$f"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The template unit sets GPU=%i, the index the instance is named after. An
+# index is only a position in nvidia-smi's enumeration: after a card is added,
+# removed or re-enumerated, @1 can name a different card, and the daemon would
+# clamp that one. Pin each instance to the UUID its index has right now. The
+# drop-in sorts first ("00-"), so a later drop-in such as `systemctl edit`'s
+# override.conf can still set GPU=; one that already does is left alone.
+pin_gpu_uuids() {
+  local gpu uuid dir dst
+  for gpu in ${GPUS[@]+"${GPUS[@]}"}; do
+    uuid="${GPU_UUID_OF[$gpu]:-}"
+    if [ -z "$uuid" ]; then
+      warn "msg=\"instance not pinned: GPU UUID unknown\" unit=\"$(unit_name "$gpu")\""
+      continue
+    fi
+    if dropin_sets_gpu "$gpu"; then
+      info "msg=\"instance not pinned: a drop-in already sets GPU=\" unit=\"$(unit_name "$gpu")\""
+      continue
+    fi
+    dir="$UNIT_DIR/nvidia-idle-clock@$gpu.service.d"
+    dst="$dir/$PIN_DROPIN"
+    if [ -e "$dir" ] && [ ! -d "$dir" ]; then
+      die "drop-in path exists and is not a directory: $dir"
+    fi
+    if [ ! -d "$dir" ]; then
+      if [ "$DRY_RUN" -eq 1 ]; then
+        info "msg=\"would create directory\" path=\"$dir\""
+      else
+        CREATED_DIRS+=("$dir")
+        install -d -m 0755 --owner=root --group=root -- "$dir"
+      fi
+    fi
+    STAGE_CONTENT="$(printf '%s\n' \
+      "# Written by install.sh: binds $(unit_name "$gpu") to the card that was GPU $gpu" \
+      "# (${GPU_NAME_OF[$gpu]:-unknown}) when it was installed, so a changed enumeration" \
+      "# order cannot move it to another card. To serve another GPU, set GPU= in a" \
+      "# later drop-in (sudo systemctl edit $(unit_name "$gpu")); re-run install.sh to re-pin." \
+      "[Service]" \
+      "Environment=GPU=$uuid")"$'\n'
+    stage_file - "$dst" 0644
+    if [ "$DRY_RUN" -eq 1 ]; then
+      info "msg=\"would pin instance to GPU UUID\" unit=\"$(unit_name "$gpu")\" uuid=\"$uuid\""
+    else
+      info "msg=\"pinned instance to GPU UUID\" unit=\"$(unit_name "$gpu")\" uuid=\"$uuid\""
+    fi
+  done
 }
 
 remove_legacy_unit() {
@@ -848,6 +1005,7 @@ main() {
   # systemd/nvidia-smi is reported before anything is copied, root or not.
   preflight
   load_gpu_indexes
+  load_gpu_details
   resolve_gpus
 
   # --dry-run writes nothing, so it works without root (and stays testable).
@@ -873,6 +1031,7 @@ main() {
   stage_file "$CTL_SRC" "$CTL_DST" 0755 0
   stage_file "$UNIT_SRC" "$UNIT_DST" 0644
   remove_legacy_unit
+  pin_gpu_uuids
   daemon_reload
   verify_installed
   clear_stale_keep_clocks

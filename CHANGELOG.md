@@ -51,6 +51,14 @@ and this project adheres to
 
 ### Fixed
 
+- **installer:** every installed instance is pinned to its GPU's UUID with the drop-in
+  `nvidia-idle-clock@<N>.service.d/00-gpu-uuid.conf`. The template's `GPU=%i` is only an enumeration
+  position, so after a card was added, removed or re-enumerated an instance could clamp a different
+  card; now it follows its card, or fails when that card is gone. Instances whose drop-ins already
+  set `GPU=` are left alone, and a later drop-in still overrides the pin.
+- **installer:** without a GPU argument, a GPU that drives a display (`display_active=Enabled`) is no
+  longer selected; pass it explicitly to include it. An explicitly selected display GPU is warned
+  about.
 - **installer:** after a daemon or unit change, `install.sh` now try-restarts every active
   `nvidia-idle-clock@*.service`, not only the instances of the GPUs passed in this run.
   `sudo ./install.sh 0` used to leave a running `nvidia-idle-clock@1.service` on the old code

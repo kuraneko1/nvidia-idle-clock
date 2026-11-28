@@ -255,6 +255,19 @@ make_nvidia_smi_shim() {
 uuid0="${FAKE_UUID0:-GPU-00000000-1111-2222-3333-444444444444}"
 uuid1="${FAKE_UUID1:-GPU-55555555-6666-7777-8888-999999999999}"
 case "$*" in
+  *--query-gpu=index,uuid,name,display_active*)
+    [ -n "${FAKE_DETAILS_FAIL:-}" ] && exit 9
+    for g in ${FAKE_GPUS:-0 1}; do
+      case "$g" in
+        0) u="$uuid0" ;;
+        1) u="$uuid1" ;;
+        *) u="GPU-0000000$g-aaaa-bbbb-cccc-dddddddddddd" ;;
+      esac
+      d=Disabled
+      case " ${FAKE_DISPLAY_GPUS:-} " in *" $g "*) d=Enabled ;; esac
+      printf '%s, %s, Fake V100, %s\n' "$g" "$u" "$d"
+    done
+    ;;
   *--query-gpu=index,uuid*)
     printf '0, %s\n1, %s\n' "$uuid0" "$uuid1"
     ;;
@@ -386,6 +399,7 @@ stat -c 'INSTALLED_MODE=%a' /usr/local/sbin/nvidia-idle-clock 2>/dev/null || ech
 stat -c 'UNIT_OWNER=%u:%g' /etc/systemd/system/nvidia-idle-clock@.service 2>/dev/null || echo 'UNIT_OWNER=missing'
 stat -c 'CTL_OWNER=%u:%g' /usr/local/sbin/nvidia-idle-clockctl 2>/dev/null || echo 'CTL_OWNER=missing'
 stat -c 'CTL_MODE=%a' /usr/local/sbin/nvidia-idle-clockctl 2>/dev/null || echo 'CTL_MODE=missing'
+stat -c 'PIN_OWNER=%u:%g' /etc/systemd/system/nvidia-idle-clock@0.service.d/00-gpu-uuid.conf 2>/dev/null || echo 'PIN_OWNER=missing'
 exit \$rc
 EOF
   } >"$script"
@@ -535,6 +549,33 @@ assert_contains "$OUT" 'would enable" unit="nvidia-idle-clock@1.service' "GPU UU
 reset_shim_log
 run_install --dry-run GPU-99999999-9999-9999-9999-999999999999
 assert_rc 2 "unknown GPU UUID exits 2"
+
+# A GPU that drives a display is not an idle compute GPU: the default "every
+# detected GPU" skips it, an explicit argument still includes it (with a
+# warning), and a host where every GPU drives a display needs an explicit list.
+reset_shim_log
+FAKE_DISPLAY_GPUS=1 run_install --dry-run
+assert_rc 0 "a display GPU does not fail the default selection"
+assert_contains "$ERR" 'skipped GPU with an active display" gpu=1' "the display GPU is skipped by default"
+assert_not_contains "$OUT" 'would enable" unit="nvidia-idle-clock@1.service' "the display GPU gets no instance by default"
+assert_contains "$OUT" 'would enable" unit="nvidia-idle-clock@0.service' "the compute GPU is still selected"
+
+reset_shim_log
+FAKE_DISPLAY_GPUS=1 run_install --dry-run 1
+assert_rc 0 "an explicit display GPU is accepted"
+assert_contains "$ERR" 'GPU drives a display" gpu=1' "an explicit display GPU is warned about"
+assert_contains "$OUT" 'would enable" unit="nvidia-idle-clock@1.service' "an explicit display GPU is selected"
+
+reset_shim_log
+FAKE_DISPLAY_GPUS="0 1" run_install --dry-run
+assert_rc 1 "only display GPUs and no argument exits 1"
+assert_contains "$ERR" "every detected GPU drives a display" "the empty default selection is explained"
+
+reset_shim_log
+FAKE_DETAILS_FAIL=1 run_install --dry-run
+assert_rc 0 "an unreadable display state does not fail the install"
+assert_contains "$ERR" "could not read GPU UUIDs and display state" "the missing details are reported"
+assert_contains "$OUT" 'would enable" unit="nvidia-idle-clock@1.service' "without details every GPU is selected as before"
 
 reset_shim_log
 run_install --dry-run MIG-11111111-2222-3333-4444-555555555555
@@ -833,6 +874,13 @@ else
   assert_contains "$OUT" "verified installed ctl" "the installed nvidia-idle-clockctl is verified"
   assert_contains "$(<"$SB/etc_systemd/nvidia-idle-clock@.service")" \
     "EnvironmentFile=-/etc/nvidia-idle-clock/instance-%i.env" "the installed unit reads the ctl settings"
+  assert_contains "$OUT" "PIN_OWNER=0:0" "the UUID pin is owned by root:root"
+  assert_contains "$(cat "$SB/etc_systemd/nvidia-idle-clock@0.service.d/00-gpu-uuid.conf" 2>/dev/null)" \
+    "Environment=GPU=GPU-00000000-1111-2222-3333-444444444444" "GPU 0 is pinned to its UUID"
+  assert_contains "$(cat "$SB/etc_systemd/nvidia-idle-clock@1.service.d/00-gpu-uuid.conf" 2>/dev/null)" \
+    "Environment=GPU=GPU-55555555-6666-7777-8888-999999999999" "GPU 1 is pinned to its UUID"
+  assert_equal "$(file_mode "$SB/etc_systemd/nvidia-idle-clock@0.service.d/00-gpu-uuid.conf")" "644" "the UUID pin is mode 0644"
+  assert_contains "$OUT" 'pinned instance to GPU UUID" unit="nvidia-idle-clock@0.service"' "the pin is reported"
   assert_contains "$LOG" "systemctl enable --now nvidia-idle-clock@0.service" "GPU 0 is enabled"
   assert_contains "$LOG" "systemctl enable --now nvidia-idle-clock@1.service" "GPU 1 is enabled"
   assert_contains "$LOG" "systemctl try-restart nvidia-idle-clock@0.service" "active GPU 0 is try-restarted"
@@ -870,6 +918,46 @@ else
   else
     ok "rollback removes the newly created unit"
   fi
+  if [ -e "$SB/etc_systemd/nvidia-idle-clock@0.service.d" ] || [ -e "$SB/etc_systemd/nvidia-idle-clock@1.service.d" ]; then
+    bad "rollback removes the UUID pins and their directories"
+  else
+    ok "rollback removes the UUID pins and their directories"
+  fi
+
+  # An administrator's GPU= (another GPU, a UUID, a wrapper setup such as the
+  # z170 guard) wins: no pin is written for that instance, others are pinned.
+  new_sandbox pin-respects-dropin
+  mkdir -p "$SB/etc_systemd/nvidia-idle-clock@0.service.d"
+  printf '[Service]\nEnvironment="GPU=GPU-55555555-6666-7777-8888-999999999999" NVSMI=/x\n' \
+    >"$SB/etc_systemd/nvidia-idle-clock@0.service.d/10-host.conf"
+  write_inner_install "$SB/out/inner.sh" "0 1"
+  run_in_sandbox "$SB" "$SB/out/inner.sh"
+  assert_rc 0 "install with an existing GPU= drop-in exits 0"
+  assert_contains "$OUT" 'instance not pinned: a drop-in already sets GPU=" unit="nvidia-idle-clock@0.service"' \
+    "an existing GPU= drop-in is respected"
+  if [ -e "$SB/etc_systemd/nvidia-idle-clock@0.service.d/00-gpu-uuid.conf" ]; then
+    bad "no pin is written next to an existing GPU= drop-in"
+  else
+    ok "no pin is written next to an existing GPU= drop-in"
+  fi
+  assert_contains "$(cat "$SB/etc_systemd/nvidia-idle-clock@1.service.d/00-gpu-uuid.conf" 2>/dev/null)" \
+    "Environment=GPU=GPU-55555555-6666-7777-8888-999999999999" "the other instance is still pinned"
+
+  # A card was swapped: re-running the installer re-pins to the new UUID and
+  # keeps the old pin as a backup that systemd does not read (not *.conf).
+  new_sandbox pin-repin
+  mkdir -p "$SB/etc_systemd/nvidia-idle-clock@0.service.d"
+  printf '[Service]\nEnvironment=GPU=GPU-deadbeef-0000-0000-0000-000000000000\n' \
+    >"$SB/etc_systemd/nvidia-idle-clock@0.service.d/00-gpu-uuid.conf"
+  write_inner_install "$SB/out/inner.sh" "0"
+  run_in_sandbox "$SB" "$SB/out/inner.sh"
+  assert_rc 0 "re-pinning exits 0"
+  assert_contains "$(cat "$SB/etc_systemd/nvidia-idle-clock@0.service.d/00-gpu-uuid.conf" 2>/dev/null)" \
+    "Environment=GPU=GPU-00000000-1111-2222-3333-444444444444" "the pin follows the current card"
+  assert_equal "$(glob_count "$SB/etc_systemd/nvidia-idle-clock@0.service.d" '00-gpu-uuid.conf.bak.*')" "1" \
+    "the old pin is kept as a backup"
+  assert_equal "$(glob_count "$SB/etc_systemd/nvidia-idle-clock@0.service.d" '.00-gpu-uuid.conf.*')" "0" \
+    "no temporary pin file is left behind"
 
   # #46: GPU 0 already ran before the install (enabled and active). A failed
   # enable of GPU 1 must not stop or disable that healthy instance.
@@ -1158,12 +1246,18 @@ export FAKE_ENABLE_FAIL_UNIT="nvidia-idle-clock@0.service"'
     "rollback leaves instances outside the GPU list alone"
 
   # #22: with an identical payload there is nothing to restart, not even an
-  # active instance outside this run's GPU list. The sandbox has no
-  # nvidia-idle-clockctl yet, so this also proves that installing the tool
-  # alone restarts nothing (#59).
+  # active instance outside this run's GPU list. The first run installs the
+  # daemon, the unit and the UUID pin; the second finds all three identical.
+  # nvidia-idle-clockctl is removed in between, so this also proves that
+  # installing the tool alone restarts nothing (#59).
   new_sandbox unchanged
-  cp -p "$ROOT_DIR/nvidia-idle-clock" "$SB/usr_local_sbin/nvidia-idle-clock"
-  cp -p "$ROOT_DIR/nvidia-idle-clock@.service" "$SB/etc_systemd/nvidia-idle-clock@.service"
+  write_inner_install "$SB/out/first.sh" "0"
+  run_in_sandbox "$SB" "$SB/out/first.sh"
+  assert_rc 0 "first install of the unchanged case exits 0"
+  rm -f "$SB/usr_local_sbin/nvidia-idle-clockctl"
+  : >"$BLOG"
+  rm -rf "$SB/tree"
+  mkdir -p "$SB/tree"
   write_inner_install "$SB/out/inner.sh" "0" \
     'export FAKE_ACTIVE_UNITS="nvidia-idle-clock@0.service nvidia-idle-clock@1.service"
 export FAKE_UNITS="nvidia-idle-clock@0.service nvidia-idle-clock@1.service"'

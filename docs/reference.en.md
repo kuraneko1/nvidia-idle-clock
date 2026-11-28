@@ -236,6 +236,16 @@ backup (`<path>.bak.<YYYYMMDDTHHMMSS>`).
 
 - Replacing an existing file always leaves a `.bak.<timestamp>` copy (a second install within the
   same second adds the PID).
+- Without a GPU argument every detected GPU is used **except one that drives a display**
+  (`display_active=Enabled`): it is skipped with `level=warn msg="skipped GPU with an active display"`.
+  Pass it explicitly to include it (a warning says the desktop may become sluggish while it is
+  clamped). If every GPU drives a display, the install stops and asks for an explicit list.
+- Every installed instance is **pinned to its GPU's UUID** with
+  `/etc/systemd/system/nvidia-idle-clock@<N>.service.d/00-gpu-uuid.conf`
+  (`Environment=GPU=GPU-...`), so a changed enumeration order cannot move `@<N>` to another card;
+  if that card is gone, the instance fails instead of clamping a different one. An instance whose
+  drop-ins already set `GPU=` is not pinned. Re-run `install.sh` for that GPU after swapping a card
+  to re-pin it (the old pin is kept as `00-gpu-uuid.conf.bak.<timestamp>`, which systemd ignores).
 - Instances that were already active are switched to the new code with `systemctl try-restart`
   only when the payload changed. This covers every active `nvidia-idle-clock@*.service`, including
   one outside this run's GPU list (`sudo ./install.sh 0` also restarts a running `@1`), because all
@@ -320,6 +330,10 @@ Environment=IDLE_SECONDS=120
 ```bash
 sudo systemctl restart nvidia-idle-clock@0.service
 ```
+
+`install.sh` pins each instance to its GPU's UUID with `00-gpu-uuid.conf`. That drop-in sorts first,
+so a `GPU=` in `override.conf` (what `systemctl edit` writes) still wins; the installer never adds a
+pin next to a drop-in that already sets `GPU=`.
 
 **Do not point `GPU=` at a GPU that another instance already uses.** The card is excluded with
 `flock`; a second instance logs `level=error msg="gpu already managed"` and exits **3**
