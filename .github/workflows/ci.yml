@@ -64,6 +64,12 @@ jobs:
             echo "tests/run.sh not present yet - skipping"
           fi
 
+      - name: Run z170 guard tests
+        run: |
+          # Host-specific nvidia-smi guard (docs/z170-v100.ja.md); the tests
+          # mock every nvidia-smi call.
+          python3 -m unittest -v test_z170_guard_nvidia_smi
+
       - name: Run installer tests
         run: |
           # The installer suite shims every privileged command; the assertions

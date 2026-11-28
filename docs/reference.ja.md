@@ -198,6 +198,16 @@ sudo systemctl enable --now nvidia-idle-clock@1.service   # GPU 1
 | `-n`, `--dry-run` | 実行内容を表示するだけで何も変更しない |
 | `--keep-clocks` | ユニットとファイルだけ削除し、クロック上限は保持する (デーモンの停止処理と `ExecStopPost --unlock` は `-rgc` を実行しない。下記参照) |
 
+`--keep-clocks` なしの場合、`uninstall.sh` が解除するのは nvidia-idle-clock がまだ保持している
+可能性のあるクロックだけ。`systemctl disable --now` のたびにデーモンの停止処理と
+`ExecStopPost --unlock` が走り、`gpu<N>.locked` マーカーのある GPU だけを解除して、`-rgc` の
+成功を確認してからマーカーを消す。全ユニットを止めたあと、`uninstall.sh` はまだ残っている
+`gpu<N>.locked` (停止時の解除に失敗した GPU) ごとに `nvidia-smi -i <N> -rgc` を実行し、その
+マーカーを消す。`-rgc` に失敗した場合はマーカーを残したままアンインストール失敗とする。
+**マーカーのない GPU は、インスタンスがあったとしても一切リセットしない。** その GPU の
+クロックロックは別のツールか利用者が設定したものなので、そのまま残す。`--dry-run` はマーカーの
+ある GPU を一覧表示する (状態ディレクトリは root 専用なので sudo で実行する)。
+
 `--keep-clocks` を指定すると、`uninstall.sh` はユニットを止める前に
 `${STATE_DIR:-/run/nvidia-idle-clock}/keep-clocks` を書く。デーモンの停止処理とユニットの
 `ExecStopPost --unlock` はこのマーカーを尊重して `-rgc` を実行せず、`gpu<N>.locked` マーカーも
@@ -226,14 +236,17 @@ systemd の動作、ソースファイルの存在を確認し、引数エラー
 - 既存ファイルを置き換えるときは必ず `.bak.<timestamp>` を残す (同じ秒に 2 回実行した
   場合は PID を足す)。
 - 稼働中だったインスタンスは、ペイロードが変わったときだけ `systemctl try-restart` で
-  新しいコードに切り替える。再起動に失敗した場合は exit 1 で報告するが、インストール済みの
+  新しいコードに切り替える。対象は稼働中のすべての `nvidia-idle-clock@*.service` で、今回の
+  GPU リストにないものも含む (`sudo ./install.sh 0` は稼働中の `@1` も再起動する)。全インスタンスが
+  インストール済みの同じデーモンを動かしているためで、そうしたインスタンスを有効化・停止・
+  rollback することはない。再起動に失敗した場合は exit 1 で報告するが、インストール済みの
   ユニットは残す。
 - root で動かすチェックアウトは、root または sudo 実行ユーザーが所有し、world-writable で
   なく、共有グループ経由の group-writable でもないこと。満たさない場合は `--force` なしで
   拒否する (何も書き込まない)。
 - `uninstall.sh` はユニットを止められなかった時点でファイルを残す (動いているデーモンを
-  ユニットなしにしない)。削除後にファイルが消えたことを検証し、`-rgc` の成否も確認する
-  (`--keep-clocks` のときは解除しない)。
+  ユニットなしにしない)。削除後にファイルが消えたことを検証し、停止後もマーカーが残っていた
+  GPU については `-rgc` の成否も確認する (`--keep-clocks` のときは解除しない)。
 
 ## デーモンのコマンドライン
 
@@ -329,11 +342,16 @@ sudo ./uninstall.sh
 手動:
 
 ```bash
-sudo systemctl disable --now 'nvidia-idle-clock@*'
+sudo systemctl disable --now 'nvidia-idle-clock@*'   # 停止のたびに自分がクランプした GPU を解除する
 sudo rm -f /etc/systemd/system/nvidia-idle-clock@.service /usr/local/sbin/nvidia-idle-clock
 sudo systemctl daemon-reload
-for g in $(nvidia-smi --query-gpu=index --format=csv,noheader); do sudo nvidia-smi -i "$g" -rgc; done
+# 残るのは停止時の解除に失敗したクランプだけで、そのマーカーも残っている
+sudo sh -c 'for m in /run/nvidia-idle-clock/gpu*.locked; do [ -f "$m" ] || continue
+  g=${m##*/gpu}; g=${g%.locked}; nvidia-smi -i "$g" -rgc && rm -f "$m"; done'
 ```
+
+全 GPU に `nvidia-smi -rgc` を実行しないこと。nvidia-idle-clock が管理していない GPU に
+他のツールや利用者が設定したクロックロックまで解除してしまう。
 
 ## 実測データ
 
@@ -585,6 +603,10 @@ level=error msg="gpu already managed" gpu=1 hint="another instance holds /run/nv
 - `Environment=GPU=` の重複で 2 つのインスタンスが同じカードを指すと、2 つ目は起動時に
   `msg="gpu already managed"` を出して exit 3 で終了する (`flock` による排他)。
   `RestartPreventExitStatus=3` なので再起動ループにはならない。
+- `uninstall.sh` がリセットするのは nvidia-idle-clock の状態マーカーがまだ残っている GPU だけで、
+  デーモンの起動時処理や `--unlock` と同じ規則に従う。マーカーのないカードには `-rgc` を一切
+  実行しないので、このプロジェクトがクランプしていないカードに他の人が設定したクロックロックは
+  アンインストール後も残る。
 - 自分の管理下のカード (ワークステーション、単独利用の推論サーバ) でのみ使うこと。
 
 ## 先行事例

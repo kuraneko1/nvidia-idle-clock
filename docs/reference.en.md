@@ -203,6 +203,16 @@ sudo systemctl enable --now nvidia-idle-clock@1.service   # GPU 1
 | `-n`, `--dry-run` | print every action without changing anything |
 | `--keep-clocks` | remove the units and files but keep the clock limit; the daemon's stop path and `ExecStopPost --unlock` skip `-rgc` (see below) |
 
+Without `--keep-clocks`, `uninstall.sh` resets only the clocks nvidia-idle-clock may still hold.
+Every `systemctl disable --now` already runs the daemon's stop path and `ExecStopPost --unlock`,
+which release exactly the GPUs that carry a `gpu<N>.locked` marker and remove the marker after a
+verified `-rgc`. Once all units are stopped, `uninstall.sh` runs `nvidia-smi -i <N> -rgc` for each
+`gpu<N>.locked` that is still there (a release that failed during the stop) and removes that
+marker; a failed `-rgc` keeps the marker and fails the uninstall. **A GPU without a marker is
+never reset**, even if it had an instance: a clock lock on it was set by another tool or user and
+is left alone. `--dry-run` lists the marked GPUs (run it with sudo, the state directory is
+root-only).
+
 With `--keep-clocks`, `uninstall.sh` writes `${STATE_DIR:-/run/nvidia-idle-clock}/keep-clocks`
 before it stops the units. The daemon's stop path and the unit's `ExecStopPost --unlock` respect
 that marker: they skip `-rgc` and leave the `gpu<N>.locked` markers in place, and the stop still
@@ -230,14 +240,16 @@ backup (`<path>.bak.<YYYYMMDDTHHMMSS>`).
   drop-ins already set `GPU=` is not pinned. Re-run `install.sh` for that GPU after swapping a card
   to re-pin it (the old pin is kept as `00-gpu-uuid.conf.bak.<timestamp>`, which systemd ignores).
 - Instances that were already active are switched to the new code with `systemctl try-restart`
-  only when the payload changed. A failed restart is reported with exit 1 but the installed units
-  are kept.
+  only when the payload changed. This covers every active `nvidia-idle-clock@*.service`, including
+  one outside this run's GPU list (`sudo ./install.sh 0` also restarts a running `@1`), because all
+  instances run the one installed daemon; such an instance is never enabled, stopped or rolled back.
+  A failed restart is reported with exit 1 but the installed units are kept.
 - A checkout used for a root install must be owned by root or by the user running sudo, must not
   be world writable, and must not be group writable through a shared group; otherwise it is
   refused without `--force` (nothing is written).
 - `uninstall.sh` leaves the files in place when a unit cannot be stopped (a running daemon must
   not be left without its unit). After removal it verifies that the files are gone and checks the
-  `-rgc` result (`--keep-clocks` skips the release).
+  `-rgc` result of every GPU whose marker outlived the stop (`--keep-clocks` skips the release).
 
 ## Daemon command line
 
@@ -333,11 +345,16 @@ sudo ./uninstall.sh
 Manual:
 
 ```bash
-sudo systemctl disable --now 'nvidia-idle-clock@*'
+sudo systemctl disable --now 'nvidia-idle-clock@*'   # each stop releases the GPUs it clamped
 sudo rm -f /etc/systemd/system/nvidia-idle-clock@.service /usr/local/sbin/nvidia-idle-clock
 sudo systemctl daemon-reload
-for g in $(nvidia-smi --query-gpu=index --format=csv,noheader); do sudo nvidia-smi -i "$g" -rgc; done
+# Only a clamp whose release failed during the stop is left, and it still has its marker.
+sudo sh -c 'for m in /run/nvidia-idle-clock/gpu*.locked; do [ -f "$m" ] || continue
+  g=${m##*/gpu}; g=${g%.locked}; nvidia-smi -i "$g" -rgc && rm -f "$m"; done'
 ```
+
+Do not run `nvidia-smi -rgc` on every GPU: it also clears clock locks that other tools or users
+set on GPUs nvidia-idle-clock never managed.
 
 ## Measurements
 
@@ -595,6 +612,9 @@ per-process setting.
 - If `Environment=GPU=` makes two instances point at the same card, the second one logs
   `msg="gpu already managed"` and exits 3 (`flock` exclusion). `RestartPreventExitStatus=3`
   keeps that from becoming a restart loop.
+- `uninstall.sh` resets only GPUs that still carry an nvidia-idle-clock state marker, the same rule
+  the daemon's startup and `--unlock` follow. It never runs `-rgc` on a card without a marker, so a
+  clock lock someone else set on a card this project did not clamp survives the uninstall.
 - Use it only on cards you own and nobody else uses (a workstation, a single-tenant inference box).
 
 ## Prior art / related work
