@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **installer:** a failure reported through `die()` after the first write now rolls back like any
+  other failure (#13). `exit` does not fire the ERR trap, so a unit destination that is not a
+  regular file (checked after the daemon was already replaced) or a checksum mismatch of the
+  installed daemon used to leave the new daemon and its `.bak.*` backup in place without rolling
+  back. Preflight errors and `--dry-run`, which write nothing, still exit 1/2 without a rollback.
+
 ## [0.2.4] - 2026-10-22
 
 Documentation release: the README now states its limits and its footguns up front. No code change.
