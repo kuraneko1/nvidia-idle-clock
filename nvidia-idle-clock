@@ -75,7 +75,9 @@ oneline() {
 
 # level=info|warn|error msg="<stable event>" key=value ... on stdout, English
 # only. No timestamp: journald adds one, and a plain stdout line cannot set a
-# syslog priority, so the severity is a field (issue #29).
+# syslog priority, so the severity is a field (issue #29). --print-config moves
+# the log to stderr so its stdout carries nothing but KEY=VALUE lines (#59).
+LOG_FD=1
 log() {
   local level="$1" msg="$2" line field
   shift 2
@@ -84,7 +86,7 @@ log() {
   # while `while IFS= read` still has its temporary IFS in effect, and "$*"
   # would then concatenate the fields with no separator.
   for field in "$@"; do line+=" $field"; done
-  printf '%s\n' "$line"
+  printf '%s\n' "$line" >&"$LOG_FD"
 }
 
 # --- command line ----------------------------------------------------------
@@ -93,6 +95,7 @@ log() {
 # daemon and unlock clocks (issue #25).
 usage_line() {
   printf 'usage: nvidia-idle-clock [-h|--help] [-V|--version] [-n|--dry-run] [-u|--unlock]\n'
+  printf '                         [--print-config]\n'
 }
 
 usage() {
@@ -116,6 +119,11 @@ options:
                  touches marked GPUs only, and removes each marker it released.
                  While $STATE_DIR/keep-clocks exists it releases nothing and
                  exits 0 (the uninstaller's --keep-clocks).
+      --print-config
+                 validate exactly like --dry-run, then print the resolved
+                 settings as KEY=VALUE lines on stdout and exit. The log goes
+                 to stderr. This is the validation backend of
+                 nvidia-idle-clockctl; it never locks or unlocks clocks.
 
 environment variables (all optional; the numeric knobs are validated before
 the daemon touches a GPU):
@@ -133,7 +141,8 @@ the daemon touches a GPU):
   NVSMI               path to nvidia-smi; empty = resolve from PATH
 
 exit status:
-  0  clean stop, or --help / --version / --dry-run / --unlock succeeded
+  0  clean stop, or --help / --version / --dry-run / --unlock /
+     --print-config succeeded
   1  runtime failure (no usable GPU, nvidia-smi missing, unlock failed)
   2  invalid configuration or unknown argument
   3  the GPU is already managed by another instance (nothing was touched)
@@ -149,6 +158,7 @@ EOF
 
 DRY_RUN=0
 UNLOCK_MODE=0
+PRINT_CONFIG=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -h | --help)
@@ -164,6 +174,13 @@ while [ "$#" -gt 0 ]; do
       ;;
     -u | --unlock)
       UNLOCK_MODE=1
+      ;;
+    --print-config)
+      # A dry run whose result is machine-readable: same validation, same GPU
+      # resolution, same exit codes, no GPU state change (#59).
+      DRY_RUN=1
+      PRINT_CONFIG=1
+      LOG_FD=2
       ;;
     *)
       log error "unknown argument" "arg=$1"
@@ -271,6 +288,7 @@ csv() {
 # reports indices, so UUID selectors are normalised here.
 INDEXES=()
 UUIDS=()
+declare -A UUID_OF=()
 _gpu_lines=$("$NVSMI" --query-gpu=index,uuid --format=csv,noheader,nounits 2>&1)
 _rc=$?
 if [ "$_rc" -ne 0 ]; then
@@ -289,6 +307,7 @@ while IFS= read -r _line; do
   is_uint "$_idx" || continue
   INDEXES+=("$_idx")
   UUIDS+=("$_uuid")
+  UUID_OF[$_idx]="$_uuid"
 done <<< "$_gpu_lines"
 if [ "${#INDEXES[@]}" -eq 0 ]; then
   log error "no usable gpu" "requested=$GPU" "known=none"
@@ -326,10 +345,12 @@ IDS=$(csv "${GPU_IDS[@]}")
 # the driver with rc=0 ("Treating as warning"), so refuse to start instead of
 # pretending a clamp works (issue #1). --unlock only releases a lock, so the
 # check would be a needless way for the recovery path to fail.
+declare -A MAX_CLK_OF=()
 if [ "$UNLOCK_MODE" -eq 0 ]; then
   for _g in "${GPU_IDS[@]}"; do
     _max=$("$NVSMI" -i "$_g" --query-gpu=clocks.max.gr --format=csv,noheader,nounits 2>/dev/null)
     _max="${_max//[^0-9]/}"
+    MAX_CLK_OF[$_g]="$_max"
     if [ -z "$_max" ]; then
       log warn "clocks.max.gr unavailable" "gpu=$_g"
       continue
@@ -482,6 +503,31 @@ now_ms() { # sets NOW_MS (ms); the decimal separator is locale dependent
 # daemon would resolve them, then the plan is printed and nothing is changed.
 # No -lgc/-rgc call is made, the state directory is not created and the loop is
 # never entered (issue #25).
+if [ "$PRINT_CONFIG" -eq 1 ]; then
+  # The contract with nvidia-idle-clockctl (#59): one KEY=VALUE per line, the
+  # values exactly as the daemon would run with them. GPU_UUID and MAX_CLK
+  # follow the order of GPU; an unreadable clocks.max.gr is an empty field.
+  _uuids=()
+  _maxes=()
+  for _g in "${GPU_IDS[@]}"; do
+    _uuids+=("${UUID_OF[$_g]:-}")
+    _maxes+=("${MAX_CLK_OF[$_g]:-}")
+  done
+  _join() { local IFS=,; printf '%s' "$*"; }
+  printf '%s=%s\n' \
+    GPU "$IDS" \
+    GPU_UUID "$(_join "${_uuids[@]}")" \
+    MAX_CLK "$(_join "${_maxes[@]}")" \
+    MIN_CLK "$MIN_CLK" \
+    IDLE_CAP "$IDLE_CAP" \
+    IDLE_SECONDS "$IDLE_SECONDS" \
+    SAMPLE_MS "$SAMPLE_MS" \
+    UTIL_THRESHOLD "$UTIL_THRESHOLD" \
+    REASSERT_SECONDS "$REASSERT_SECONDS" \
+    SKIP_IF_LOW "$SKIP_IF_LOW" \
+    COOLDOWN_SECONDS "$COOLDOWN_SECONDS"
+  exit 0
+fi
 if [ "$DRY_RUN" -eq 1 ]; then
   log info "dry run" "gpu=$IDS" "min_mhz=$MIN_CLK" "cap_mhz=$IDLE_CAP" \
     "idle_s=$IDLE_SECONDS" "sample_ms=$SAMPLE_MS" "nvidia_smi=$NVSMI" \

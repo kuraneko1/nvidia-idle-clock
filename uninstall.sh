@@ -10,12 +10,17 @@ set -euo pipefail
 PROG="$(basename -- "$0")"
 
 DAEMON_BIN="/usr/local/sbin/nvidia-idle-clock"
+CTL_BIN="/usr/local/sbin/nvidia-idle-clockctl"
 UNIT_TEMPLATE="/etc/systemd/system/nvidia-idle-clock@.service"
 LEGACY_UNIT="/etc/systemd/system/nvidia-idle-clock.service"
 LEGACY_UNIT_NAME="nvidia-idle-clock.service"
 # Template drop-in directory: systemd keeps "nvidia-idle-clock@.service.d"
 # for the template itself, plus one "*.service.d" per instance.
 UNIT_DIR="/etc/systemd/system"
+# Per-instance settings written by nvidia-idle-clockctl (#59). They are
+# configuration like the drop-ins above, so they go with them. NIDC_CONFIG_DIR
+# is the same override the tool honours.
+CONFIG_DIR="${NIDC_CONFIG_DIR:-/etc/nvidia-idle-clock}"
 
 # Marker directory shared with the daemon (STATE_DIR, default
 # /run/nvidia-idle-clock). While "$STATE_DIR/keep-clocks" exists, the daemon's
@@ -41,8 +46,9 @@ usage() {
 usage: $PROG [OPTIONS]
 
 Stop and disable every nvidia-idle-clock instance, remove the installed
-daemon and unit files (including per-instance drop-in directories) and
-release the GPU clock locks with "nvidia-smi -rgc".
+daemon, nvidia-idle-clockctl and unit files (including per-instance drop-in
+directories and the settings in $CONFIG_DIR) and release the GPU clock
+locks with "nvidia-smi -rgc".
 
 options:
   -h, --help        show this help and exit
@@ -257,6 +263,10 @@ remove_files() {
   remove_path "$UNIT_TEMPLATE"
   remove_path "$LEGACY_UNIT"
   remove_path "$DAEMON_BIN"
+  remove_path "$CTL_BIN"
+  if [ -d "$CONFIG_DIR" ] || [ -L "$CONFIG_DIR" ]; then
+    remove_path "$CONFIG_DIR" recursive
+  fi
 
   # Drop-ins are the documented place for per-GPU settings, and they survive
   # a reinstall; remove the template directory and every instance directory.
@@ -388,7 +398,7 @@ release_clocks() {
 # Verify the end state instead of trusting the exit codes alone.
 verify_removed() {
   local path missing=0
-  for path in "$UNIT_TEMPLATE" "$LEGACY_UNIT" "$DAEMON_BIN"; do
+  for path in "$UNIT_TEMPLATE" "$LEGACY_UNIT" "$DAEMON_BIN" "$CTL_BIN" "$CONFIG_DIR"; do
     if [ -e "$path" ] || [ -L "$path" ]; then
       error "msg=\"file still present after removal\" path=\"$path\""
       FAIL=1
@@ -403,7 +413,7 @@ verify_removed() {
     fi
   done
   [ "$missing" -eq 0 ] || return 0
-  info "msg=\"verified removal\" paths=\"$UNIT_TEMPLATE $LEGACY_UNIT $DAEMON_BIN\""
+  info "msg=\"verified removal\" paths=\"$UNIT_TEMPLATE $LEGACY_UNIT $DAEMON_BIN $CTL_BIN $CONFIG_DIR\""
 }
 
 main() {

@@ -353,7 +353,7 @@ new_sandbox() {
   rm -rf -- "$SB"
   mkdir -p "$SB/usr_local_sbin" "$SB/etc_systemd" "$SB/src" "$SB/tree" "$SB/out"
   cp -p "$ROOT_DIR/install.sh" "$ROOT_DIR/nvidia-idle-clock" \
-    "$ROOT_DIR/nvidia-idle-clock@.service" "$SB/src/"
+    "$ROOT_DIR/nvidia-idle-clock@.service" "$ROOT_DIR/nvidia-idle-clockctl" "$SB/src/"
   BLOG="$SB/out/shim.log"
   : >"$BLOG"
 }
@@ -397,6 +397,8 @@ echo "INNER_RC=\$rc"
 stat -c 'INSTALLED_OWNER=%u:%g' /usr/local/sbin/nvidia-idle-clock 2>/dev/null || echo 'INSTALLED_OWNER=missing'
 stat -c 'INSTALLED_MODE=%a' /usr/local/sbin/nvidia-idle-clock 2>/dev/null || echo 'INSTALLED_MODE=missing'
 stat -c 'UNIT_OWNER=%u:%g' /etc/systemd/system/nvidia-idle-clock@.service 2>/dev/null || echo 'UNIT_OWNER=missing'
+stat -c 'CTL_OWNER=%u:%g' /usr/local/sbin/nvidia-idle-clockctl 2>/dev/null || echo 'CTL_OWNER=missing'
+stat -c 'CTL_MODE=%a' /usr/local/sbin/nvidia-idle-clockctl 2>/dev/null || echo 'CTL_MODE=missing'
 stat -c 'PIN_OWNER=%u:%g' /etc/systemd/system/nvidia-idle-clock@0.service.d/00-gpu-uuid.conf 2>/dev/null || echo 'PIN_OWNER=missing'
 exit \$rc
 EOF
@@ -666,7 +668,7 @@ make_tree() {
   local dir="$1"
   mkdir -p "$dir"
   cp -p "$ROOT_DIR/install.sh" "$ROOT_DIR/nvidia-idle-clock" \
-    "$ROOT_DIR/nvidia-idle-clock@.service" "$dir/"
+    "$ROOT_DIR/nvidia-idle-clock@.service" "$ROOT_DIR/nvidia-idle-clockctl" "$dir/"
 }
 
 TREE_OK="$WORK/tree-ok"
@@ -718,7 +720,7 @@ PUB="$WORK/pub"
 mkdir -p "$PUB/tree"
 chmod 0777 "$PUB"
 cp -p "$ROOT_DIR/install.sh" "$ROOT_DIR/nvidia-idle-clock" \
-  "$ROOT_DIR/nvidia-idle-clock@.service" "$PUB/tree/"
+  "$ROOT_DIR/nvidia-idle-clock@.service" "$ROOT_DIR/nvidia-idle-clockctl" "$PUB/tree/"
 chmod -R go-w "$PUB/tree"
 reset_shim_log
 _run "$PUB/tree/install.sh" --dry-run 0
@@ -867,6 +869,11 @@ else
   assert_contains "$OUT" "INSTALLED_OWNER=0:0" "installed daemon is owned by root:root"
   assert_contains "$OUT" "INSTALLED_MODE=755" "installed daemon mode is verified inside the sandbox"
   assert_contains "$OUT" "UNIT_OWNER=0:0" "installed unit is owned by root:root"
+  assert_contains "$OUT" "CTL_OWNER=0:0" "installed nvidia-idle-clockctl is owned by root:root"
+  assert_contains "$OUT" "CTL_MODE=755" "installed nvidia-idle-clockctl is mode 0755"
+  assert_contains "$OUT" "verified installed ctl" "the installed nvidia-idle-clockctl is verified"
+  assert_contains "$(<"$SB/etc_systemd/nvidia-idle-clock@.service")" \
+    "EnvironmentFile=-/etc/nvidia-idle-clock/instance-%i.env" "the installed unit reads the ctl settings"
   assert_contains "$OUT" "PIN_OWNER=0:0" "the UUID pin is owned by root:root"
   assert_contains "$(cat "$SB/etc_systemd/nvidia-idle-clock@0.service.d/00-gpu-uuid.conf" 2>/dev/null)" \
     "Environment=GPU=GPU-00000000-1111-2222-3333-444444444444" "GPU 0 is pinned to its UUID"
@@ -1241,10 +1248,13 @@ export FAKE_ENABLE_FAIL_UNIT="nvidia-idle-clock@0.service"'
   # #22: with an identical payload there is nothing to restart, not even an
   # active instance outside this run's GPU list. The first run installs the
   # daemon, the unit and the UUID pin; the second finds all three identical.
+  # nvidia-idle-clockctl is removed in between, so this also proves that
+  # installing the tool alone restarts nothing (#59).
   new_sandbox unchanged
   write_inner_install "$SB/out/first.sh" "0"
   run_in_sandbox "$SB" "$SB/out/first.sh"
   assert_rc 0 "first install of the unchanged case exits 0"
+  rm -f "$SB/usr_local_sbin/nvidia-idle-clockctl"
   : >"$BLOG"
   rm -rf "$SB/tree"
   mkdir -p "$SB/tree"
@@ -1256,6 +1266,8 @@ export FAKE_UNITS="nvidia-idle-clock@0.service nvidia-idle-clock@1.service"'
   assert_rc 0 "reinstall with identical payload exits 0"
   assert_contains "$OUT" "payload unchanged" "identical payload is reported as unchanged"
   assert_not_contains "$LOG" "try-restart" "identical payload does not restart the instance"
+  assert_equal "$(file_mode "$SB/usr_local_sbin/nvidia-idle-clockctl")" "755" \
+    "a missing nvidia-idle-clockctl is installed without a restart"
 
   # #48: "uninstall.sh --keep-clocks" leaves a marker for the current boot.
   # A successful install must clear it before enabling the units, otherwise
@@ -1294,13 +1306,17 @@ export FAKE_UNITS="nvidia-idle-clock@0.service nvidia-idle-clock@1.service"'
   # uninstall (#20).
   new_sandbox uninstall
   printf '#!/usr/bin/env bash\nexit 0\n' >"$SB/usr_local_sbin/nvidia-idle-clock"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$SB/usr_local_sbin/nvidia-idle-clockctl"
   printf '[Unit]\nDescription=unit\n' >"$SB/etc_systemd/nvidia-idle-clock@.service"
   dropin_dirs "$SB"
   mkdir -p "$SB/state"
   : >"$SB/state/gpu0.locked"
   : >"$SB/state/gpu0.lock"
   : >"$SB/state/gpuX.locked"
-  write_inner_uninstall "$SB/out/inner.sh" "" 'export FAKE_UNITS="nvidia-idle-clock@0.service"'
+  mkdir -p "$SB/nidc-config"
+  printf 'GPU=GPU-00000000-1111-2222-3333-444444444444\n' >"$SB/nidc-config/instance-0.env"
+  write_inner_uninstall "$SB/out/inner.sh" "" 'export FAKE_UNITS="nvidia-idle-clock@0.service"
+export NIDC_CONFIG_DIR='"'$SB/nidc-config'"
   run_in_sandbox "$SB" "$SB/out/inner.sh"
   LOG="$(bwrap_log)"
   assert_rc 0 "uninstall in sandbox exits 0"
@@ -1318,7 +1334,7 @@ export FAKE_UNITS="nvidia-idle-clock@0.service nvidia-idle-clock@1.service"'
     ok "the marker of a released GPU is removed"
   fi
   assert_contains "$OUT" "verified removal" "removal is verified"
-  for name in nvidia-idle-clock nvidia-idle-clock@.service \
+  for name in nvidia-idle-clock nvidia-idle-clockctl nvidia-idle-clock@.service \
               nvidia-idle-clock@.service.d nvidia-idle-clock@0.service.d; do
     if [ -e "$SB/usr_local_sbin/$name" ] || [ -e "$SB/etc_systemd/$name" ]; then
       bad "uninstall removes $name"
@@ -1326,6 +1342,11 @@ export FAKE_UNITS="nvidia-idle-clock@0.service nvidia-idle-clock@1.service"'
       ok "uninstall removes $name"
     fi
   done
+  if [ -e "$SB/nidc-config" ]; then
+    bad "uninstall removes the nvidia-idle-clockctl settings"
+  else
+    ok "uninstall removes the nvidia-idle-clockctl settings"
+  fi
 
   # #20: both instances were found and stopped and each stop released its own
   # clamp (no marker is left), so the uninstaller resets nothing. An instance

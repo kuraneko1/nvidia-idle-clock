@@ -1,0 +1,1676 @@
+#!/usr/bin/env bash
+# nvidia-idle-clockctl
+# Configuration front end for the nvidia-idle-clock@<N>.service instances (#59).
+#
+# One backend, two front ends: `config` (interactive, needs a terminal) and
+# `config show` / `config set` (non-interactive, optional --json) share the GPU
+# resolution, the validation and the persistence code below.
+#
+#   * The daemon is the only validator. Every candidate configuration is run
+#     through `nvidia-idle-clock --print-config` with exactly the environment
+#     the unit would get, so the range rules, MIN_CLK <= IDLE_CAP and the
+#     clocks.max.gr check exist once, in the daemon.
+#   * Settings live in one EnvironmentFile per instance,
+#     $CONFIG_DIR/instance-<N>.env, which the template unit reads with
+#     `EnvironmentFile=-`. systemd applies EnvironmentFile= after every
+#     Environment= line, including the ones from drop-ins, so a key in that
+#     file wins; a key it does not set falls back to the unit, its drop-ins and
+#     the daemon defaults, in that order.
+#   * The file binds the instance to a GPU UUID (GPU=GPU-...). The daemon
+#     resolves the UUID on every start, so a changed enumeration order cannot
+#     move a configuration to another card, and this tool refuses to edit an
+#     instance whose binding is not the GPU that was asked for.
+#   * The file is parsed, never sourced: only GPU and the eight knobs below are
+#     accepted, as plain KEY=VALUE lines, from a root-owned file that nobody
+#     else can write (systemd hands every key in it to a root process).
+set -uo pipefail
+export LC_ALL=C
+
+VERSION="0.2.4"
+PROG="nvidia-idle-clockctl"
+SCHEMA_VERSION=1
+
+SELF=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
+DAEMON="$(dirname -- "$SELF")/nvidia-idle-clock"
+CONFIG_DIR="${NIDC_CONFIG_DIR:-/etc/nvidia-idle-clock}"
+NVSMI="${NVSMI:-}"
+
+# The settings this tool manages, in display order. Nothing else is ever
+# written to a configuration file, whatever the command line says.
+KEYS=(IDLE_SECONDS IDLE_CAP MIN_CLK SAMPLE_MS UTIL_THRESHOLD COOLDOWN_SECONDS REASSERT_SECONDS SKIP_IF_LOW)
+declare -A KEY_HELP=(
+  [IDLE_SECONDS]="idle time before clamping (s)"
+  [IDLE_CAP]="upper clock while idle (MHz)"
+  [MIN_CLK]="lower clock of the idle lock (MHz)"
+  [SAMPLE_MS]="utilization sampling interval (ms)"
+  [UTIL_THRESHOLD]="utilization <= this counts as idle (%)"
+  [COOLDOWN_SECONDS]="no re-clamp this soon after a release (s)"
+  [REASSERT_SECONDS]="re-apply the lock this often while locked (s)"
+  [SKIP_IF_LOW]="1 = do not clamp a GPU that already idles low"
+)
+key_flag() { local k="${1,,}"; printf '%s' "${k//_/-}"; }
+key_json() { printf '%s' "${1,,}"; }
+is_key() { local k; for k in "${KEYS[@]}"; do [ "$k" = "$1" ] && return 0; done; return 1; }
+
+# Same shape as the daemon's UUID selector.
+UUID_RE='^GPU-[0-9A-Za-z]{8}(-[0-9A-Za-z]{4}){3}-[0-9A-Za-z]{12}$'
+
+# --- exit codes ------------------------------------------------------------
+RC_OK=0
+RC_RUNTIME=1     # nvidia-smi / systemd / daemon / file system problem
+RC_USAGE=2       # bad command line, or interactive mode without a terminal
+RC_INVALID=3     # the configuration or the GPU selection does not validate
+RC_DENIED=4      # writing needs root
+RC_ROLLED_BACK=5 # apply failed, the previous settings were restored
+RC_BROKEN=6      # apply failed and so did the rollback
+
+# --- diagnostics -------------------------------------------------------------
+# Errors and warnings are collected so that --json can report them, and are
+# echoed to stderr so a human or a log sees them either way.
+ERR_CODE=()
+ERR_MSG=()
+ERR_KEY=()
+ERR_VALUE=()
+WARN_MSG=()
+EXIT_RC=$RC_OK
+QUIET=0
+
+code_rc() {
+  case "$1" in
+    usage) printf '%s' "$RC_USAGE" ;;
+    invalid_value | gpu_not_found | gpu_unsupported | gpu_identity_mismatch \
+      | binding_conflict | config_file_invalid | config_file_insecure)
+      printf '%s' "$RC_INVALID" ;;
+    permission_denied) printf '%s' "$RC_DENIED" ;;
+    *) printf '%s' "$RC_RUNTIME" ;;
+  esac
+}
+
+add_error() { # code message [key] [value]
+  ERR_CODE+=("$1")
+  ERR_MSG+=("$2")
+  ERR_KEY+=("${3:-}")
+  ERR_VALUE+=("${4:-}")
+  if [ "$EXIT_RC" -eq 0 ]; then EXIT_RC=$(code_rc "$1"); fi
+  if [ "$QUIET" -eq 0 ]; then printf '%s: error: %s\n' "$PROG" "$2" >&2; fi
+}
+
+add_warning() {
+  WARN_MSG+=("$1")
+  if [ "$QUIET" -eq 0 ]; then printf '%s: warning: %s\n' "$PROG" "$1" >&2; fi
+}
+
+has_errors() { [ "${#ERR_CODE[@]}" -gt 0 ]; }
+
+
+clear_errors() {
+  ERR_CODE=()
+  ERR_MSG=()
+  ERR_KEY=()
+  ERR_VALUE=()
+  EXIT_RC=$RC_OK
+}
+
+# --- JSON ------------------------------------------------------------------
+json_str() {
+  local s="$1" out="" c i
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  if [[ "$s" == *[[:cntrl:]]* ]]; then
+    for (( i = 0; i < ${#s}; i++ )); do
+      c="${s:i:1}"
+      if [[ "$c" == [[:cntrl:]] ]]; then
+        out+=$(printf '\\u%04x' "'$c")
+      else
+        out+="$c"
+      fi
+    done
+    s="$out"
+  fi
+  printf '"%s"' "$s"
+}
+
+json_str_or_null() { if [ -n "$1" ]; then json_str "$1"; else printf 'null'; fi; }
+
+# A decimal digit string as a JSON number (no leading zeros), else null.
+json_int_or_null() {
+  case "$1" in
+    '' | *[!0-9]*) printf 'null' ;;
+    *) if [ "${#1}" -le 15 ]; then printf '%s' "$((10#$1))"; else printf 'null'; fi ;;
+  esac
+}
+
+json_bool() { if [ "$1" = "1" ]; then printf 'true'; else printf 'false'; fi; }
+
+json_errors() {
+  local i sep="" out="["
+  for i in ${ERR_CODE[@]+"${!ERR_CODE[@]}"}; do
+    out+="${sep}{\"code\":$(json_str "${ERR_CODE[$i]}"),\"message\":$(json_str "${ERR_MSG[$i]}")"
+    out+=",\"key\":$(json_str_or_null "$(err_key_json "${ERR_KEY[$i]}")")"
+    out+=",\"value\":$(json_str_or_null "${ERR_VALUE[$i]}")}"
+    sep=","
+  done
+  printf '%s]' "$out"
+}
+
+err_key_json() { if [ -n "$1" ]; then key_json "$1"; fi; }
+
+json_warnings() {
+  local w sep="" out="["
+  for w in ${WARN_MSG[@]+"${WARN_MSG[@]}"}; do
+    out+="${sep}$(json_str "$w")"
+    sep=","
+  done
+  printf '%s]' "$out"
+}
+
+# --- usage -------------------------------------------------------------------
+usage() {
+  cat <<EOF
+usage: $PROG [-h|--help] [-V|--version] <command> [options]
+
+Configure nvidia-idle-clock@<N>.service instances. The daemon itself
+(nvidia-idle-clock) stays the power-control loop; this tool only edits,
+validates and applies its settings.
+
+commands:
+  gpus [--json]
+      list the GPUs nvidia-smi reports and the instance bound to each
+  config [--interactive]
+      interactive editor; needs a terminal on stdin and never runs from a
+      pipe or a script
+  config show (--gpu SEL | --instance N) [--json]
+      show the effective settings of one instance and where each comes from
+  config set (--gpu SEL | --instance N) (--dry-run | --apply)
+             [--idle-seconds S] [--idle-cap MHZ] [--min-clk MHZ]
+             [--sample-ms MS] [--util-threshold PCT] [--cooldown-seconds S]
+             [--reassert-seconds S] [--skip-if-low 0|1] [--unset NAME|all]...
+             [--settle S] [--json]
+      validate a change; --dry-run stops there, --apply (root) writes the
+      instance's configuration file atomically and restarts that instance
+      if it is running, restoring the previous file if it does not come back
+
+selection:
+  --gpu SEL       GPU index or UUID as nvidia-smi reports it right now
+  --instance N    the N of nvidia-idle-clock@N.service
+  With --gpu alone the instance already bound to that UUID is used, else the
+  instance named after the GPU's current index. An instance bound to a
+  different GPU is refused instead of being silently redirected.
+
+options:
+  --json          print one JSON document on stdout (diagnostics stay on stderr)
+  --unset NAME    drop a setting from the configuration file so the unit, its
+                  drop-ins or the daemon default apply again (NAME is a flag
+                  name such as idle-cap, an environment name such as IDLE_CAP,
+                  or "all"); may be repeated
+  --settle S      after a restart the instance must stay running this many
+                  seconds to count as applied (default 3)
+
+settings file:  $CONFIG_DIR/instance-<N>.env (EnvironmentFile= of the unit;
+                it overrides Environment= in the unit and its drop-ins)
+
+exit status:
+  0  success          3  invalid configuration or GPU selection (nothing changed)
+  1  runtime failure  4  --apply needs root (nothing changed)
+  2  usage error      5  apply failed, previous settings restored
+                      6  apply failed and the rollback failed too
+EOF
+}
+
+usage_error() { # message
+  add_error usage "$1"
+  if [ "${JSON:-0}" -eq 1 ]; then emit_json_bare "${CMD_NAME:-}"; fi
+  printf "usage: %s [-h|--help] [-V|--version] <command> [options] (see '%s --help')\n" "$PROG" "$PROG" >&2
+  exit "$RC_USAGE"
+}
+
+# Minimal document for failures that happen before a target exists.
+emit_json_bare() { # command
+  printf '{"schema_version":%s,"command":%s,"ok":false,"errors":%s,"warnings":%s}\n' \
+    "$SCHEMA_VERSION" "$(json_str_or_null "$1")" "$(json_errors)" "$(json_warnings)"
+}
+
+# --- nvidia-smi --------------------------------------------------------------
+# Resolved like the daemon resolves it: an explicit NVSMI must be executable,
+# otherwise PATH, otherwise /usr/bin/nvidia-smi.
+resolve_nvsmi() {
+  if [ -z "$NVSMI" ]; then
+    NVSMI=$(command -v nvidia-smi 2>/dev/null || true)
+    if [ -z "$NVSMI" ]; then NVSMI=/usr/bin/nvidia-smi; fi
+  fi
+  if [ ! -x "$NVSMI" ]; then
+    add_error nvidia_smi_missing "nvidia-smi not found at $NVSMI (set NVSMI=/path/to/nvidia-smi or add it to PATH)"
+    return 1
+  fi
+}
+
+trim() { # string -> without leading/trailing blanks
+  local s="$1"
+  s="${s#"${s%%[! ]*}"}"
+  s="${s%"${s##*[! ]}"}"
+  printf '%s' "$s"
+}
+
+G_IDX=()
+G_UUID=()
+G_NAME=()
+enumerate_gpus() {
+  local out rc line idx rest uuid name
+  G_IDX=()
+  G_UUID=()
+  G_NAME=()
+  resolve_nvsmi || return 1
+  out=$("$NVSMI" --query-gpu=index,uuid,name --format=csv,noheader,nounits 2>&1)
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    add_error nvidia_smi_failed "nvidia-smi --query-gpu failed (rc=$rc): $(printf '%s' "$out" | head -n 1)"
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    idx=$(trim "${line%%,*}")
+    rest="${line#*,}"
+    uuid=$(trim "${rest%%,*}")
+    name=""
+    case "$rest" in *,*) name=$(trim "${rest#*,}") ;; esac
+    case "$idx" in '' | *[!0-9]*) continue ;; esac
+    G_IDX+=("$((10#$idx))")
+    G_UUID+=("$uuid")
+    G_NAME+=("$name")
+  done <<< "$out"
+  if [ "${#G_IDX[@]}" -eq 0 ]; then
+    add_error gpu_not_found "nvidia-smi reported no GPU"
+    return 1
+  fi
+}
+
+# GPU position (into the G_ arrays) for an index or a UUID, else 1.
+find_gpu() { # selector -> position on stdout
+  local sel="$1" i
+  for i in "${!G_IDX[@]}"; do
+    case "$sel" in
+      *[!0-9]*) if [ "${G_UUID[$i],,}" = "${sel,,}" ]; then printf '%s' "$i"; return 0; fi ;;
+      *) if [ "${G_IDX[$i]}" -eq "$((10#$sel))" ]; then printf '%s' "$i"; return 0; fi ;;
+    esac
+  done
+  return 1
+}
+
+# Syntax of a selector: one index or one GPU UUID. A list or a MIG device
+# cannot be the target of one instance.
+check_selector() { # selector origin -> 0 ok, 1 unusable (error recorded)
+  local sel="$1" origin="$2"
+  case "$sel" in
+    *,*)
+      add_error gpu_unsupported "$origin '$sel' names several GPUs; one instance manages one GPU"
+      return 1 ;;
+    MIG-* | mig-*)
+      add_error gpu_unsupported "$origin '$sel' is a MIG device; clock locks apply to the whole GPU, select the parent GPU"
+      return 1 ;;
+    '' )
+      add_error gpu_not_found "$origin is empty"
+      return 1 ;;
+  esac
+  case "$sel" in
+    *[!0-9]*) [[ "$sel" =~ $UUID_RE ]] && return 0 ;;
+    *) [ "${#sel}" -le 4 ] && return 0 ;;
+  esac
+  add_error gpu_not_found "$origin '$sel' is not a GPU index or UUID"
+  return 1
+}
+
+# --- configuration files -----------------------------------------------------
+# Owned by root (or, for a non-root caller, by that caller - tests and
+# read-only use), never a symlink, never group or world writable.
+path_insecure() { # path -> reason on stdout when insecure
+  local p="$1" uid mode euid
+  if [ -L "$p" ]; then printf 'is a symbolic link'; return 0; fi
+  uid=$(stat -c %u -- "$p" 2>/dev/null) || { printf 'cannot be inspected'; return 0; }
+  mode=$(stat -c %a -- "$p" 2>/dev/null) || { printf 'cannot be inspected'; return 0; }
+  euid=$(id -u)
+  if [ "$uid" -ne 0 ] && { [ "$euid" -eq 0 ] || [ "$uid" -ne "$euid" ]; }; then
+    printf 'is owned by uid %s, expected root' "$uid"
+    return 0
+  fi
+  if [ $(( 8#$mode & 8#022 )) -ne 0 ]; then
+    printf 'is writable by group or others (mode %s)' "$mode"
+    return 0
+  fi
+  return 1
+}
+
+config_path() { printf '%s/instance-%s.env' "$CONFIG_DIR" "$1"; }
+unit_name() { printf 'nvidia-idle-clock@%s.service' "$1"; }
+
+# Strict reader. Fills RF (key -> value), RF_EXISTS; on a problem sets
+# RF_ERRCODE / RF_ERROR and returns 1. Nothing in the file is executed.
+declare -A RF=()
+RF_EXISTS=0
+RF_ERRCODE=""
+RF_ERROR=""
+read_env_file() { # path
+  local path="$1" line k v n=0 why
+  RF=()
+  RF_EXISTS=0
+  RF_ERRCODE=""
+  RF_ERROR=""
+  if [ ! -e "$path" ] && [ ! -L "$path" ]; then return 0; fi
+  if [ -d "$CONFIG_DIR" ] && why=$(path_insecure "$CONFIG_DIR"); then
+    RF_ERRCODE=config_file_insecure
+    RF_ERROR="$CONFIG_DIR $why; refusing to trust anything in it"
+    return 1
+  fi
+  if why=$(path_insecure "$path"); then
+    RF_ERRCODE=config_file_insecure
+    RF_ERROR="$path $why; refusing to read it"
+    return 1
+  fi
+  if [ ! -f "$path" ] || [ ! -r "$path" ]; then
+    RF_ERRCODE=config_file_invalid
+    RF_ERROR="$path is not a readable regular file"
+    return 1
+  fi
+  RF_EXISTS=1
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$(( n + 1 ))
+    case "$line" in '' | '#'*) continue ;; esac
+    if ! [[ "$line" =~ ^([A-Z_][A-Z0-9_]*)=(.*)$ ]]; then
+      RF_ERRCODE=config_file_invalid
+      RF_ERROR="$path line $n is not a plain KEY=VALUE assignment"
+      return 1
+    fi
+    k="${BASH_REMATCH[1]}"
+    v="${BASH_REMATCH[2]}"
+    if [ "$k" != GPU ] && ! is_key "$k"; then
+      RF_ERRCODE=config_file_invalid
+      RF_ERROR="$path line $n sets $k, which $PROG does not manage (allowed: GPU ${KEYS[*]})"
+      return 1
+    fi
+    if [ -n "${RF[$k]+x}" ]; then
+      RF_ERRCODE=config_file_invalid
+      RF_ERROR="$path line $n sets $k a second time"
+      return 1
+    fi
+    if [ "$k" = GPU ]; then
+      if ! [[ "$v" =~ $UUID_RE ]]; then
+        RF_ERRCODE=config_file_invalid
+        RF_ERROR="$path line $n: GPU must be a GPU UUID, got '$v'"
+        return 1
+      fi
+    else
+      case "$v" in
+        '' | *[!0-9]*)
+          RF_ERRCODE=config_file_invalid
+          RF_ERROR="$path line $n: $k must be a plain decimal number, got '$v'"
+          return 1 ;;
+      esac
+    fi
+    RF[$k]="$v"
+  done < "$path"
+  return 0
+}
+
+# instance -> bound UUID for every readable configuration file. A file that
+# cannot be used is remembered in SCAN_WARN_* and reported by
+# flush_scan_warnings, except the target's own file, which gets an error.
+B_INST=()
+B_UUID=()
+SCAN_WARN_PATH=()
+SCAN_WARN_MSG=()
+load_bindings() {
+  local f n
+  B_INST=()
+  B_UUID=()
+  SCAN_WARN_PATH=()
+  SCAN_WARN_MSG=()
+  [ -d "$CONFIG_DIR" ] || return 0
+  for f in "$CONFIG_DIR"/instance-*.env; do
+    [ -e "$f" ] || continue
+    n="${f##*/instance-}"
+    n="${n%.env}"
+    case "$n" in '' | *[!0-9]*) continue ;; esac
+    if ! read_env_file "$f"; then
+      SCAN_WARN_PATH+=("$f")
+      SCAN_WARN_MSG+=("$RF_ERROR")
+      continue
+    fi
+    if [ -n "${RF[GPU]+x}" ]; then
+      B_INST+=("$((10#$n))")
+      B_UUID+=("${RF[GPU]}")
+    fi
+  done
+}
+
+flush_scan_warnings() { # [path to leave out]
+  local i
+  for i in ${SCAN_WARN_PATH[@]+"${!SCAN_WARN_PATH[@]}"}; do
+    [ "${SCAN_WARN_PATH[$i]}" = "${1:-}" ] && continue
+    add_warning "${SCAN_WARN_MSG[$i]}; its binding is ignored"
+  done
+  SCAN_WARN_PATH=()
+  SCAN_WARN_MSG=()
+}
+
+bound_instances_of() { # uuid -> instances bound to it, space separated
+  local i out=""
+  for i in ${B_INST[@]+"${!B_INST[@]}"}; do
+    if [ "${B_UUID[$i],,}" = "${1,,}" ]; then out+="${out:+ }${B_INST[$i]}"; fi
+  done
+  printf '%s' "$out"
+}
+
+# --- systemd -----------------------------------------------------------------
+# What `systemctl show` reports for the target unit. Environment= is parsed
+# for the managed keys only; nothing from it is evaluated.
+declare -A U_ENV=()
+U_SYSTEMD=0
+U_LOAD=""
+U_ACTIVE=""
+U_SUB=""
+U_PID=""
+U_NRESTARTS=""
+U_FILESTATE=""
+U_ENVFILES=()
+
+env_token() { # one Environment= assignment
+  local tok="$1" k
+  [[ "$tok" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || return 0
+  k="${BASH_REMATCH[1]}"
+  case "$k" in
+    GPU | NVSMI) U_ENV[$k]="${BASH_REMATCH[2]}" ;;
+    *) if is_key "$k"; then U_ENV[$k]="${BASH_REMATCH[2]}"; fi ;;
+  esac
+}
+
+# systemctl prints Environment= space separated, quoting an assignment that
+# contains blanks and escaping inside the quotes.
+parse_environment() {
+  local s="$1" tok="" c i inq=0 esc=0 have=0
+  for (( i = 0; i < ${#s}; i++ )); do
+    c="${s:i:1}"
+    if [ "$esc" -eq 1 ]; then tok+="$c"; esc=0; have=1; continue; fi
+    if [ "$inq" -eq 1 ] && [ "$c" = '\' ]; then esc=1; continue; fi
+    if [ "$c" = '"' ]; then inq=$(( 1 - inq )); have=1; continue; fi
+    if [ "$inq" -eq 0 ] && [ "$c" = ' ' ]; then
+      if [ "$have" -eq 1 ]; then env_token "$tok"; fi
+      tok=""
+      have=0
+      continue
+    fi
+    tok+="$c"
+    have=1
+  done
+  if [ "$have" -eq 1 ]; then env_token "$tok"; fi
+}
+
+unit_show() { # unit -> fills U_*
+  local unit="$1" out line v
+  U_ENV=()
+  U_ENVFILES=()
+  U_SYSTEMD=0
+  U_LOAD=""
+  U_ACTIVE=""
+  U_SUB=""
+  U_PID=""
+  U_NRESTARTS=""
+  U_FILESTATE=""
+  command -v systemctl >/dev/null 2>&1 || return 1
+  out=$(systemctl show -p LoadState -p ActiveState -p SubState -p MainPID -p NRestarts \
+    -p UnitFileState -p Environment -p EnvironmentFiles "$unit" 2>/dev/null) || return 1
+  U_SYSTEMD=1
+  while IFS= read -r line; do
+    v="${line#*=}"
+    case "$line" in
+      LoadState=*) U_LOAD="$v" ;;
+      ActiveState=*) U_ACTIVE="$v" ;;
+      SubState=*) U_SUB="$v" ;;
+      MainPID=*) U_PID="$v" ;;
+      NRestarts=*) U_NRESTARTS="$v" ;;
+      UnitFileState=*) U_FILESTATE="$v" ;;
+      Environment=*) parse_environment "$v" ;;
+      EnvironmentFiles=*) U_ENVFILES+=("${v% (ignore_errors=*}") ;;
+    esac
+  done <<< "$out"
+  return 0
+}
+
+unit_reads_config() { # path -> 0 when the unit lists it as EnvironmentFile
+  local f
+  for f in ${U_ENVFILES[@]+"${U_ENVFILES[@]}"}; do
+    [ "$f" = "$1" ] && return 0
+  done
+  return 1
+}
+
+# --- target resolution ---------------------------------------------------------
+# Shared by every front end. Sets the T_* variables and CF (the instance's
+# configuration file), or records errors and returns 1.
+T_INSTANCE=""
+T_UNIT=""
+T_FILE=""
+T_POS=""
+T_BIND=""
+T_BIND_SRC=""
+declare -A CF=()
+CF_EXISTS=0
+
+resolve_target() { # selector instance
+  local sel="$1" inst="$2" req="" bound bind pos k
+  T_POS=""
+  enumerate_gpus || return 1
+  load_bindings
+  if [ -n "$sel" ]; then
+    check_selector "$sel" "--gpu" || return 1
+    if ! req=$(find_gpu "$sel"); then
+      add_error gpu_not_found "GPU '$sel' is not present (nvidia-smi reports: $(gpu_summary))"
+      return 1
+    fi
+  fi
+  if [ -n "$inst" ]; then
+    T_INSTANCE="$inst"
+  else
+    bound=$(bound_instances_of "${G_UUID[$req]}")
+    case "$bound" in
+      *' '*)
+        add_error binding_conflict "${G_UUID[$req]} is bound by several instances ($bound); remove the duplicates from $CONFIG_DIR"
+        return 1 ;;
+      '') T_INSTANCE="${G_IDX[$req]}" ;;
+      *) T_INSTANCE="$bound" ;;
+    esac
+  fi
+  T_UNIT=$(unit_name "$T_INSTANCE")
+  T_FILE=$(config_path "$T_INSTANCE")
+
+  if ! unit_show "$T_UNIT"; then
+    add_warning "systemd is not reachable; unit settings and state are unknown"
+  elif [ "$U_LOAD" = "not-found" ]; then
+    add_warning "$T_UNIT is not installed (run install.sh); only daemon defaults apply"
+  fi
+
+  CF=()
+  CF_EXISTS=0
+  if ! read_env_file "$T_FILE"; then
+    flush_scan_warnings "$T_FILE"
+    add_error "$RF_ERRCODE" "$RF_ERROR"
+    return 1
+  fi
+  flush_scan_warnings "$T_FILE"
+  CF_EXISTS="$RF_EXISTS"
+  for k in GPU "${KEYS[@]}"; do
+    if [ -n "${RF[$k]+x}" ]; then CF[$k]="${RF[$k]}"; fi
+  done
+
+  # The binding the daemon would act on: the file, else the unit and its
+  # drop-ins, else the template's GPU=%i.
+  if [ -n "${CF[GPU]+x}" ]; then
+    bind="${CF[GPU]}"
+    T_BIND_SRC=config_file
+  elif [ -n "${U_ENV[GPU]+x}" ]; then
+    bind="${U_ENV[GPU]}"
+    T_BIND_SRC=unit
+  else
+    bind="$T_INSTANCE"
+    T_BIND_SRC=instance
+  fi
+  T_BIND="$bind"
+  check_selector "$bind" "GPU= of $T_UNIT" || return 1
+  if ! pos=$(find_gpu "$bind"); then
+    if [ -n "$sel" ]; then
+      add_error gpu_identity_mismatch "$T_UNIT is bound to GPU $bind, which is not present; refusing to move its configuration to ${G_UUID[$req]}"
+    else
+      add_error gpu_not_found "$T_UNIT is bound to GPU $bind, which is not present (nvidia-smi reports: $(gpu_summary))"
+    fi
+    return 1
+  fi
+  if [ -n "$sel" ] && [ "$pos" != "$req" ]; then
+    add_error gpu_identity_mismatch "$T_UNIT is bound to GPU ${G_UUID[$pos]} (index ${G_IDX[$pos]}, ${G_NAME[$pos]}), not to ${G_UUID[$req]} (index ${G_IDX[$req]}, ${G_NAME[$req]}); the GPU order may have changed. Select it with --gpu ${G_UUID[$pos]} or pass the right --instance"
+    return 1
+  fi
+  T_POS="$pos"
+  return 0
+}
+
+gpu_summary() {
+  local i out=""
+  for i in "${!G_IDX[@]}"; do out+="${out:+, }${G_IDX[$i]}=${G_UUID[$i]}"; done
+  printf '%s' "${out:-none}"
+}
+
+# --- validation (the daemon is the validator) ----------------------------------
+# daemon_resolve GPU KEY=VALUE... runs `nvidia-idle-clock --print-config` with
+# exactly those settings. The caller's own environment never leaks in: every
+# managed variable is removed first. Results: R (key -> value as the daemon
+# resolved it), R_MAX_CLK, and R_ERR_* for the errors the daemon reported.
+declare -A R=()
+R_MAX_CLK=""
+R_ERR_CODE=()
+R_ERR_MSG=()
+R_ERR_KEY=()
+R_ERR_VALUE=()
+R_WARN=()
+
+daemon_resolve() { # gpu nvsmi [KEY=VALUE ...]
+  local gpu="$1" nvsmi="$2" out err rc line k v var value reason msg
+  local -a unset_args=()
+  shift 2
+  R=()
+  R_MAX_CLK=""
+  R_ERR_CODE=()
+  R_ERR_MSG=()
+  R_ERR_KEY=()
+  R_ERR_VALUE=()
+  R_WARN=()
+  if [ ! -x "$DAEMON" ]; then
+    R_ERR_CODE+=(daemon_missing)
+    R_ERR_MSG+=("the daemon is not installed next to $PROG ($DAEMON)")
+    R_ERR_KEY+=("")
+    R_ERR_VALUE+=("")
+    return 1
+  fi
+  for k in GPU NVSMI STATE_DIR "${KEYS[@]}"; do unset_args+=(-u "$k"); done
+  out=$(mktemp "${TMPDIR:-/tmp}/$PROG.XXXXXX") || return 1
+  TMP_FILES+=("$out")
+  err=$(mktemp "${TMPDIR:-/tmp}/$PROG.XXXXXX") || return 1
+  TMP_FILES+=("$err")
+  env "${unset_args[@]}" GPU="$gpu" NVSMI="$nvsmi" "$@" "$DAEMON" --print-config >"$out" 2>"$err"
+  rc=$?
+  while IFS= read -r line; do
+    [[ "$line" =~ ^([A-Z_]+)=(.*)$ ]] || continue
+    k="${BASH_REMATCH[1]}"
+    v="${BASH_REMATCH[2]}"
+    if [ "$k" = MAX_CLK ]; then R_MAX_CLK="$v"; else R[$k]="$v"; fi
+  done < "$out"
+  while IFS= read -r line; do
+    msg=$(log_field "$line" msg)
+    case "$line" in
+      level=warn*) R_WARN+=("daemon: $msg $(log_rest "$line")") ;;
+      level=error*)
+        case "$msg" in
+          "invalid config")
+            var=$(log_field "$line" var)
+            value=$(log_field "$line" value)
+            reason=$(log_field "$line" reason)
+            R_ERR_CODE+=(invalid_value)
+            R_ERR_MSG+=("$var=$value: $reason")
+            R_ERR_KEY+=("$var")
+            R_ERR_VALUE+=("$value") ;;
+          "no usable gpu")
+            R_ERR_CODE+=(gpu_not_found)
+            R_ERR_MSG+=("the daemon found no usable GPU for GPU=$gpu")
+            R_ERR_KEY+=("")
+            R_ERR_VALUE+=("") ;;
+          "unknown argument")
+            R_ERR_CODE+=(daemon_outdated)
+            R_ERR_MSG+=("$DAEMON does not support --print-config; reinstall with install.sh")
+            R_ERR_KEY+=("")
+            R_ERR_VALUE+=("") ;;
+          *)
+            R_ERR_CODE+=(daemon_failed)
+            R_ERR_MSG+=("daemon: $msg $(log_rest "$line")")
+            R_ERR_KEY+=("")
+            R_ERR_VALUE+=("") ;;
+        esac ;;
+    esac
+  done < "$err"
+  rm -f "$out" "$err"
+  if [ "$rc" -ne 0 ] && [ "${#R_ERR_CODE[@]}" -eq 0 ]; then
+    R_ERR_CODE+=(daemon_failed)
+    R_ERR_MSG+=("$DAEMON --print-config failed with rc=$rc")
+    R_ERR_KEY+=("")
+    R_ERR_VALUE+=("")
+  fi
+  [ "$rc" -eq 0 ]
+}
+
+# Field of a daemon log line: key=value or key="value with blanks".
+log_field() { # line key
+  local line=" $1" key="$2" rest
+  case "$line" in
+    *" $key=\""*)
+      rest="${line#*" $key=\""}"
+      printf '%s' "${rest%%\"*}" ;;
+    *" $key="*)
+      rest="${line#*" $key="}"
+      printf '%s' "${rest%% *}" ;;
+  esac
+}
+
+log_rest() { # line -> everything after msg="..."
+  local rest="${1#*msg=\"*\"}"
+  trim "$rest"
+}
+
+# The nvidia-smi the unit itself uses (a drop-in may point NVSMI at a wrapper),
+# else the one this tool resolved.
+unit_nvsmi() {
+  if [ -n "${U_ENV[NVSMI]:-}" ]; then printf '%s' "${U_ENV[NVSMI]}"; else printf '%s' "$NVSMI"; fi
+}
+
+# --- current and proposed settings ---------------------------------------------
+# For each key: *_RAW (what reaches the daemon), *_SRC (default | unit |
+# config_file) and *_VAL (the value the daemon resolved; empty when the whole
+# configuration did not validate).
+declare -A CUR_RAW=() CUR_SRC=() CUR_VAL=() NEW_RAW=() NEW_SRC=() NEW_VAL=()
+declare -A NF=()    # the proposed configuration file
+CUR_OK=0
+NEW_OK=0
+CUR_MAX_CLK=""
+NEW_MAX_CLK=""
+
+# KEY=VALUE assignments for daemon_resolve from a file map and the unit.
+merged_assignments() { # cur|new -> fills MERGED
+  local which="$1" k
+  MERGED=()
+  for k in "${KEYS[@]}"; do
+    if [ "$which" = cur ] && [ -n "${CF[$k]+x}" ]; then
+      MERGED+=("$k=${CF[$k]}")
+    elif [ "$which" = new ] && [ -n "${NF[$k]+x}" ]; then
+      MERGED+=("$k=${NF[$k]}")
+    elif [ -n "${U_ENV[$k]+x}" ]; then
+      MERGED+=("$k=${U_ENV[$k]}")
+    fi
+  done
+}
+MERGED=()
+
+resolve_current() {
+  local k
+  for k in "${KEYS[@]}"; do
+    if [ -n "${CF[$k]+x}" ]; then
+      CUR_RAW[$k]="${CF[$k]}"; CUR_SRC[$k]=config_file
+    elif [ -n "${U_ENV[$k]+x}" ]; then
+      CUR_RAW[$k]="${U_ENV[$k]}"; CUR_SRC[$k]=unit
+    else
+      CUR_RAW[$k]=""; CUR_SRC[$k]=default
+    fi
+    CUR_VAL[$k]=""
+  done
+  merged_assignments cur
+  CUR_OK=0
+  if daemon_resolve "$T_BIND" "$(unit_nvsmi)" ${MERGED[@]+"${MERGED[@]}"}; then
+    CUR_OK=1
+    for k in "${KEYS[@]}"; do CUR_VAL[$k]="${R[$k]:-}"; done
+  fi
+  CUR_MAX_CLK="$R_MAX_CLK"
+  CUR_ERR_CODE=(${R_ERR_CODE[@]+"${R_ERR_CODE[@]}"})
+  CUR_ERR_MSG=(${R_ERR_MSG[@]+"${R_ERR_MSG[@]}"})
+  CUR_ERR_KEY=(${R_ERR_KEY[@]+"${R_ERR_KEY[@]}"})
+  CUR_ERR_VALUE=(${R_ERR_VALUE[@]+"${R_ERR_VALUE[@]}"})
+  CUR_WARN=(${R_WARN[@]+"${R_WARN[@]}"})
+}
+CUR_ERR_CODE=()
+CUR_ERR_MSG=()
+CUR_ERR_KEY=()
+CUR_ERR_VALUE=()
+CUR_WARN=()
+
+# The requested change. SET_VAL holds new values, SET_UNSET the keys to drop.
+declare -A SET_VAL=() SET_UNSET=()
+
+# Build NF from CF plus the request and validate it. Identical for the
+# interactive editor and `config set`.
+build_and_validate() {
+  local k i
+  NF=()
+  NF[GPU]="${G_UUID[$T_POS]}"
+  for k in "${KEYS[@]}"; do
+    if [ -n "${SET_VAL[$k]+x}" ]; then
+      NF[$k]="${SET_VAL[$k]}"
+    elif [ -n "${SET_UNSET[$k]+x}" ]; then
+      :
+    elif [ -n "${CF[$k]+x}" ]; then
+      NF[$k]="${CF[$k]}"
+    fi
+  done
+  for k in "${KEYS[@]}"; do
+    if [ -n "${NF[$k]+x}" ]; then
+      NEW_RAW[$k]="${NF[$k]}"; NEW_SRC[$k]=config_file
+    elif [ -n "${U_ENV[$k]+x}" ]; then
+      NEW_RAW[$k]="${U_ENV[$k]}"; NEW_SRC[$k]=unit
+    else
+      NEW_RAW[$k]=""; NEW_SRC[$k]=default
+    fi
+    NEW_VAL[$k]=""
+  done
+  merged_assignments new
+  NEW_OK=0
+  if daemon_resolve "${NF[GPU]}" "$(unit_nvsmi)" ${MERGED[@]+"${MERGED[@]}"}; then
+    NEW_OK=1
+    for k in "${KEYS[@]}"; do NEW_VAL[$k]="${R[$k]:-}"; done
+  fi
+  NEW_MAX_CLK="$R_MAX_CLK"
+  for i in ${R_ERR_CODE[@]+"${!R_ERR_CODE[@]}"}; do
+    add_error "${R_ERR_CODE[$i]}" "${R_ERR_MSG[$i]}" "${R_ERR_KEY[$i]}" "${R_ERR_VALUE[$i]}"
+  done
+  for i in ${R_WARN[@]+"${!R_WARN[@]}"}; do add_warning "${R_WARN[$i]}"; done
+  # Belt and braces for the file format: whatever the daemon accepted, only
+  # plain digits are ever written next to a key.
+  for k in "${KEYS[@]}"; do
+    if [ -n "${NF[$k]+x}" ]; then
+      case "${NF[$k]}" in
+        '' | *[!0-9]*)
+          if [ "$NEW_OK" -eq 1 ]; then
+            add_error invalid_value "$k=${NF[$k]}: not a plain decimal number" "$k" "${NF[$k]}"
+            NEW_OK=0
+          fi ;;
+      esac
+    fi
+  done
+  [ "$NEW_OK" -eq 1 ]
+}
+
+# Keys whose file entry changes, and whether the GPU binding changes.
+CHANGED=()
+BIND_CHANGED=0
+compute_changes() {
+  local k
+  CHANGED=()
+  BIND_CHANGED=0
+  if [ "${CF[GPU]:-}" != "${NF[GPU]}" ]; then BIND_CHANGED=1; fi
+  for k in "${KEYS[@]}"; do
+    if [ "${CF[$k]+x}" != "${NF[$k]+x}" ] || [ "${CF[$k]:-}" != "${NF[$k]:-}" ]; then
+      CHANGED+=("$k")
+    fi
+  done
+}
+
+has_changes() { [ "$BIND_CHANGED" -eq 1 ] || [ "${#CHANGED[@]}" -gt 0 ]; }
+
+# The command line that does the same thing non-interactively.
+equivalent_command() { # mode (--dry-run|--apply)
+  local k cmd="nvidia-idle-clockctl config set --gpu ${G_UUID[$T_POS]}"
+  if [ "$T_INSTANCE" != "${G_IDX[$T_POS]}" ]; then cmd+=" --instance $T_INSTANCE"; fi
+  for k in "${KEYS[@]}"; do
+    if [ -n "${SET_VAL[$k]+x}" ]; then cmd+=" --$(key_flag "$k") ${SET_VAL[$k]}"; fi
+    if [ -n "${SET_UNSET[$k]+x}" ]; then cmd+=" --unset $(key_flag "$k")"; fi
+  done
+  printf '%s %s' "$cmd" "$1"
+}
+
+# --- persistence -------------------------------------------------------------
+TMP_FILES=()
+cleanup_tmp() {
+  local f
+  for f in ${TMP_FILES[@]+"${TMP_FILES[@]}"}; do rm -f -- "$f" 2>/dev/null || true; done
+}
+trap cleanup_tmp EXIT
+
+ensure_config_dir() {
+  local why
+  if [ ! -d "$CONFIG_DIR" ]; then
+    if [ -e "$CONFIG_DIR" ] || [ -L "$CONFIG_DIR" ]; then
+      add_error io_error "$CONFIG_DIR exists and is not a directory"
+      return 1
+    fi
+    if ! ( umask 022 && mkdir -- "$CONFIG_DIR" ) 2>/dev/null; then
+      add_error io_error "cannot create $CONFIG_DIR"
+      return 1
+    fi
+    chmod 0755 -- "$CONFIG_DIR" 2>/dev/null || true
+  fi
+  if why=$(path_insecure "$CONFIG_DIR"); then
+    add_error config_file_insecure "$CONFIG_DIR $why; refusing to write into it"
+    return 1
+  fi
+}
+
+# Render NF into a temp file next to the target and rename it into place:
+# readers see the old file or the new one, never a partial one.
+write_config() { # path
+  local path="$1" tmp k
+  tmp=$(mktemp "$CONFIG_DIR/.instance-$T_INSTANCE.env.XXXXXX" 2>/dev/null) || {
+    add_error io_error "cannot create a temporary file in $CONFIG_DIR"
+    return 1
+  }
+  TMP_FILES+=("$tmp")
+  {
+    printf '# Managed by nvidia-idle-clockctl; edit with:\n'
+    printf '#   sudo nvidia-idle-clockctl config set --instance %s ... --apply\n' "$T_INSTANCE"
+    printf '# Read by %s (EnvironmentFile=). Keys here override\n' "$T_UNIT"
+    printf '# Environment= in the unit and its drop-ins.\n'
+    printf 'GPU=%s\n' "${NF[GPU]}"
+    for k in "${KEYS[@]}"; do
+      if [ -n "${NF[$k]+x}" ]; then printf '%s=%s\n' "$k" "${NF[$k]}"; fi
+    done
+  } > "$tmp" || { add_error io_error "cannot write $tmp"; return 1; }
+  if [ "$(id -u)" -eq 0 ]; then chown 0:0 -- "$tmp" 2>/dev/null || true; fi
+  chmod 0644 -- "$tmp" || { add_error io_error "cannot chmod $tmp"; return 1; }
+  sync -- "$tmp" 2>/dev/null || true
+  mv -f -- "$tmp" "$path" || { add_error io_error "cannot rename $tmp to $path"; return 1; }
+  sync -- "$CONFIG_DIR" 2>/dev/null || true
+  return 0
+}
+
+# --- apply -------------------------------------------------------------------
+SETTLE_S=3
+A_ATTEMPTED=0
+A_WRITTEN=0
+A_RESTART="not_attempted"   # not_attempted | unchanged | restarted | not_running | failed
+A_ERROR=""
+A_STATE=""
+RB_ATTEMPTED=0
+RB_OK=""
+RB_RESTORED=""
+RB_RESTART=""
+RB_ERROR=""
+RB_STATE=""
+
+# Restart the unit and require it to stay up: Type=simple returns as soon as
+# the process exists, so a daemon that rejects its configuration a moment later
+# only shows up as a changed MainPID / NRestarts or a non-running state.
+restart_verified() { # -> 0 ok; sets VERIFY_ERROR, VERIFY_STATE
+  local out rc pid0 nr0 steps i
+  VERIFY_ERROR=""
+  VERIFY_STATE=""
+  out=$(systemctl restart "$T_UNIT" 2>&1)
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    unit_show "$T_UNIT" || true
+    VERIFY_STATE="$U_ACTIVE/$U_SUB"
+    VERIFY_ERROR="systemctl restart $T_UNIT failed (rc=$rc): $(printf '%s' "$out" | head -n 1)"
+    return 1
+  fi
+  unit_show "$T_UNIT" || true
+  pid0="$U_PID"
+  nr0="$U_NRESTARTS"
+  steps=$(( SETTLE_S * 2 ))
+  i=0
+  while :; do
+    VERIFY_STATE="$U_ACTIVE/$U_SUB"
+    if [ "$U_ACTIVE" != active ] || [ "$U_SUB" != running ] \
+       || [ -z "$U_PID" ] || [ "$U_PID" = 0 ] || [ "$U_PID" != "$pid0" ] \
+       || [ "$U_NRESTARTS" != "$nr0" ]; then
+      VERIFY_ERROR="$T_UNIT did not stay running after the restart (state $U_ACTIVE/$U_SUB, MainPID ${U_PID:-?}); see journalctl -u $T_UNIT"
+      return 1
+    fi
+    [ "$i" -lt "$steps" ] || break
+    sleep 0.5
+    i=$(( i + 1 ))
+    unit_show "$T_UNIT" || true
+  done
+  return 0
+}
+
+unit_is_running() {
+  case "$U_ACTIVE" in active | activating | reloading) return 0 ;; esac
+  return 1
+}
+
+apply_config() {
+  local backup="" lockfd="" was_running=0
+  A_ATTEMPTED=1
+  if [ "$U_SYSTEMD" -ne 1 ]; then
+    add_error systemd_unavailable "systemd is not reachable; cannot apply to $T_UNIT"
+    return 1
+  fi
+  if [ "$U_LOAD" = "not-found" ]; then
+    add_error unit_not_installed "$T_UNIT is not installed; run install.sh first"
+    return 1
+  fi
+  if ! unit_reads_config "$T_FILE"; then
+    add_error unit_unsupported "$T_UNIT does not read $T_FILE (EnvironmentFile=); the installed unit predates $PROG or a drop-in reset EnvironmentFile=. Re-run install.sh"
+    return 1
+  fi
+  ensure_config_dir || return 1
+  if command -v flock >/dev/null 2>&1; then
+    if ! exec {lockfd}>>"$CONFIG_DIR/.lock"; then
+      add_error io_error "cannot open $CONFIG_DIR/.lock"
+      return 1
+    fi
+    if ! flock -n "$lockfd"; then
+      add_error busy "another $PROG is applying a configuration; try again"
+      return 1
+    fi
+  fi
+  # The file may have changed since it was read: re-read it under the lock
+  # and refuse to overwrite a concurrent edit.
+  if ! read_env_file "$T_FILE"; then
+    add_error "$RF_ERRCODE" "$RF_ERROR"
+    return 1
+  fi
+  if [ "$RF_EXISTS" != "$CF_EXISTS" ] || [ "${RF[GPU]:-}" != "${CF[GPU]:-}" ] || ! same_knobs; then
+    add_error busy "$T_FILE changed while $PROG was running; nothing was written, run the command again"
+    return 1
+  fi
+  if ! has_changes; then
+    A_RESTART=unchanged
+    return 0
+  fi
+  if unit_is_running; then was_running=1; fi
+
+  # From here on a signal must not cut the write/restart/rollback sequence in
+  # half: the outcome is reported either way.
+  trap '' INT TERM HUP
+  if [ "$CF_EXISTS" -eq 1 ]; then
+    if ! backup=$(mktemp "$CONFIG_DIR/.instance-$T_INSTANCE.env.prev.XXXXXX" 2>/dev/null); then
+      add_error io_error "cannot create a backup of $T_FILE"
+      trap - INT TERM HUP
+      return 1
+    fi
+    TMP_FILES+=("$backup")
+    if ! cp -p -- "$T_FILE" "$backup" 2>/dev/null; then
+      add_error io_error "cannot back up $T_FILE"
+      trap - INT TERM HUP
+      return 1
+    fi
+  fi
+  if ! write_config "$T_FILE"; then
+    trap - INT TERM HUP
+    return 1
+  fi
+  A_WRITTEN=1
+  if [ "$was_running" -eq 0 ]; then
+    A_RESTART=not_running
+    A_STATE="${U_ACTIVE:-unknown}/${U_SUB:-unknown}"
+    add_warning "$T_UNIT is not running; the new settings take effect on its next start"
+    trap - INT TERM HUP
+    return 0
+  fi
+  if restart_verified; then
+    A_RESTART=restarted
+    A_STATE="$VERIFY_STATE"
+    trap - INT TERM HUP
+    return 0
+  fi
+  A_RESTART=failed
+  A_STATE="$VERIFY_STATE"
+  A_ERROR="$VERIFY_ERROR"
+  add_error apply_failed "$VERIFY_ERROR"
+
+  # Rollback: put the previous file back (or remove the new one) and restart
+  # again. Both outcomes are reported.
+  RB_ATTEMPTED=1
+  RB_RESTORED=0
+  if [ -n "$backup" ]; then
+    if mv -f -- "$backup" "$T_FILE" 2>/dev/null; then RB_RESTORED=1; fi
+  else
+    if rm -f -- "$T_FILE" 2>/dev/null && [ ! -e "$T_FILE" ]; then RB_RESTORED=1; fi
+  fi
+  if [ "$RB_RESTORED" -ne 1 ]; then
+    RB_OK=0
+    RB_RESTART=not_attempted
+    RB_ERROR="could not restore the previous $T_FILE"
+    add_error rollback_failed "$RB_ERROR"
+    trap - INT TERM HUP
+    return 1
+  fi
+  if restart_verified; then
+    RB_OK=1
+    RB_RESTART=restarted
+    RB_STATE="$VERIFY_STATE"
+  else
+    RB_OK=0
+    RB_RESTART=failed
+    RB_STATE="$VERIFY_STATE"
+    RB_ERROR="$VERIFY_ERROR"
+    add_error rollback_failed "previous settings restored but $VERIFY_ERROR"
+  fi
+  trap - INT TERM HUP
+  return 1
+}
+
+same_knobs() {
+  local k
+  for k in "${KEYS[@]}"; do
+    if [ "${RF[$k]+x}" != "${CF[$k]+x}" ] || [ "${RF[$k]:-}" != "${CF[$k]:-}" ]; then return 1; fi
+  done
+  return 0
+}
+
+apply_rc() {
+  if [ "$RB_ATTEMPTED" -eq 1 ]; then
+    if [ "$RB_OK" = 1 ]; then printf '%s' "$RC_ROLLED_BACK"; else printf '%s' "$RC_BROKEN"; fi
+    return
+  fi
+  printf '%s' "$EXIT_RC"
+}
+
+# --- JSON documents ------------------------------------------------------------
+json_gpu() {
+  if [ -z "$T_POS" ]; then printf 'null'; return; fi
+  printf '{"index":%s,"uuid":%s,"name":%s,"max_graphics_clock_mhz":%s}' \
+    "${G_IDX[$T_POS]}" "$(json_str "${G_UUID[$T_POS]}")" "$(json_str "${G_NAME[$T_POS]}")" \
+    "$(json_int_or_null "${1:-}")"
+}
+
+json_unit() {
+  if [ -z "$T_UNIT" ]; then printf 'null'; return; fi
+  local reads=0
+  if unit_reads_config "$T_FILE"; then reads=1; fi
+  printf '{"name":%s,"instance":%s,"systemd":%s,"load_state":%s,"active_state":%s,"sub_state":%s,"unit_file_state":%s,"reads_config_file":%s,"binding":{"gpu":%s,"source":%s}}' \
+    "$(json_str "$T_UNIT")" "$T_INSTANCE" "$(json_bool "$U_SYSTEMD")" \
+    "$(json_str_or_null "$U_LOAD")" "$(json_str_or_null "$U_ACTIVE")" \
+    "$(json_str_or_null "$U_SUB")" "$(json_str_or_null "$U_FILESTATE")" \
+    "$(json_bool "$reads")" "$(json_str_or_null "$T_BIND")" "$(json_str_or_null "$T_BIND_SRC")"
+}
+
+json_file() {
+  if [ -z "$T_FILE" ]; then printf 'null'; return; fi
+  printf '{"path":%s,"exists":%s}' "$(json_str "$T_FILE")" "$(json_bool "${1:-$CF_EXISTS}")"
+}
+
+json_settings() { # cur|new
+  local which="$1" k sep="" out="{" raw src val
+  for k in "${KEYS[@]}"; do
+    if [ "$which" = cur ]; then
+      raw="${CUR_RAW[$k]:-}"; src="${CUR_SRC[$k]:-default}"; val="${CUR_VAL[$k]:-}"
+    else
+      raw="${NEW_RAW[$k]:-}"; src="${NEW_SRC[$k]:-default}"; val="${NEW_VAL[$k]:-}"
+    fi
+    out+="${sep}$(json_str "$(key_json "$k")"):{\"env\":$(json_str "$k"),\"value\":$(json_int_or_null "$val")"
+    if [ "$src" = default ]; then out+=",\"raw\":null"; else out+=",\"raw\":$(json_str "$raw")"; fi
+    out+=",\"source\":$(json_str "$src")}"
+    sep=","
+  done
+  printf '%s}' "$out"
+}
+
+json_changes() {
+  local k sep="" out="["
+  if [ "$BIND_CHANGED" -eq 1 ]; then
+    out+="{\"key\":\"gpu\",\"env\":\"GPU\",\"from\":$(json_str_or_null "$T_BIND"),\"to\":$(json_str "${NF[GPU]}"),\"from_source\":$(json_str "$T_BIND_SRC"),\"to_source\":\"config_file\"}"
+    sep=","
+  fi
+  for k in ${CHANGED[@]+"${CHANGED[@]}"}; do
+    out+="${sep}{\"key\":$(json_str "$(key_json "$k")"),\"env\":$(json_str "$k")"
+    out+=",\"from\":$(json_int_or_null "${CUR_VAL[$k]:-${CUR_RAW[$k]:-}}"),\"to\":$(json_int_or_null "${NEW_VAL[$k]:-${NEW_RAW[$k]:-}}")"
+    out+=",\"from_source\":$(json_str "${CUR_SRC[$k]}"),\"to_source\":$(json_str "${NEW_SRC[$k]}")}"
+    sep=","
+  done
+  printf '%s]' "$out"
+}
+
+json_validation() { # ok [prefix-of-error-arrays: cur]
+  local ok="$1" which="${2:-}" i sep="" out="["
+  if [ "$which" = cur ]; then
+    for i in ${CUR_ERR_CODE[@]+"${!CUR_ERR_CODE[@]}"}; do
+      out+="${sep}{\"code\":$(json_str "${CUR_ERR_CODE[$i]}"),\"message\":$(json_str "${CUR_ERR_MSG[$i]}"),\"key\":$(json_str_or_null "$(err_key_json "${CUR_ERR_KEY[$i]}")"),\"value\":$(json_str_or_null "${CUR_ERR_VALUE[$i]}")}"
+      sep=","
+    done
+    printf '{"ok":%s,"errors":%s]}' "$(json_bool "$ok")" "$out"
+    return
+  fi
+  printf '{"ok":%s,"errors":%s}' "$(json_bool "$ok")" "$(json_validation_errors)"
+}
+
+# The validation errors of the proposal are the invalid_value / gpu errors in
+# the main error list.
+json_validation_errors() {
+  local i sep="" out="["
+  for i in ${ERR_CODE[@]+"${!ERR_CODE[@]}"}; do
+    case "${ERR_CODE[$i]}" in
+      invalid_value | gpu_not_found | daemon_outdated | daemon_failed | daemon_missing)
+        out+="${sep}{\"code\":$(json_str "${ERR_CODE[$i]}"),\"message\":$(json_str "${ERR_MSG[$i]}"),\"key\":$(json_str_or_null "$(err_key_json "${ERR_KEY[$i]}")"),\"value\":$(json_str_or_null "${ERR_VALUE[$i]}")}"
+        sep="," ;;
+    esac
+  done
+  printf '%s]' "$out"
+}
+
+json_apply() {
+  if [ "$A_ATTEMPTED" -ne 1 ]; then printf 'null'; return; fi
+  printf '{"config_written":%s,"restart":%s,"unit_state":%s,"error":%s}' \
+    "$(json_bool "$A_WRITTEN")" "$(json_str "$A_RESTART")" \
+    "$(json_str_or_null "$A_STATE")" "$(json_str_or_null "$A_ERROR")"
+}
+
+json_rollback() {
+  if [ "$RB_ATTEMPTED" -ne 1 ]; then printf 'null'; return; fi
+  printf '{"ok":%s,"config_restored":%s,"restart":%s,"unit_state":%s,"error":%s}' \
+    "$(json_bool "$RB_OK")" "$(json_bool "$RB_RESTORED")" "$(json_str_or_null "$RB_RESTART")" \
+    "$(json_str_or_null "$RB_STATE")" "$(json_str_or_null "$RB_ERROR")"
+}
+
+# --- human output --------------------------------------------------------------
+print_target() {
+  printf 'unit      %s (%s/%s, %s)\n' "$T_UNIT" "${U_ACTIVE:-unknown}" "${U_SUB:-unknown}" "${U_FILESTATE:-unknown}"
+  printf 'gpu       index %s  %s  %s\n' "${G_IDX[$T_POS]}" "${G_NAME[$T_POS]}" "${G_UUID[$T_POS]}"
+  printf 'binding   GPU=%s (%s)\n' "$T_BIND" "$T_BIND_SRC"
+  if [ "$CF_EXISTS" -eq 1 ]; then
+    printf 'config    %s\n' "$T_FILE"
+  else
+    printf 'config    %s (not created yet)\n' "$T_FILE"
+  fi
+}
+
+print_settings() { # cur|new
+  local which="$1" k val src
+  printf '\n%-18s %-7s %s\n' SETTING VALUE SOURCE
+  for k in "${KEYS[@]}"; do
+    if [ "$which" = cur ]; then
+      val="${CUR_VAL[$k]:-${CUR_RAW[$k]:-?}}"; src="${CUR_SRC[$k]}"
+    else
+      val="${NEW_VAL[$k]:-${NEW_RAW[$k]:-?}}"; src="${NEW_SRC[$k]}"
+    fi
+    printf '%-18s %-7s %s\n' "$k" "$val" "$src"
+  done
+}
+
+print_changes() {
+  local k
+  if ! has_changes; then
+    printf 'no changes\n'
+    return
+  fi
+  printf 'changes:\n'
+  if [ "$BIND_CHANGED" -eq 1 ]; then
+    printf '  %-18s %s (%s) -> %s (config_file)\n' GPU "$T_BIND" "$T_BIND_SRC" "${NF[GPU]}"
+  fi
+  for k in ${CHANGED[@]+"${CHANGED[@]}"}; do
+    printf '  %-18s %s (%s) -> %s (%s)\n' "$k" \
+      "${CUR_VAL[$k]:-${CUR_RAW[$k]:-?}}" "${CUR_SRC[$k]}" \
+      "${NEW_VAL[$k]:-${NEW_RAW[$k]:-?}}" "${NEW_SRC[$k]}"
+  done
+}
+
+print_validation_errors() {
+  local i
+  for i in ${ERR_CODE[@]+"${!ERR_CODE[@]}"}; do printf '  %s\n' "${ERR_MSG[$i]}"; done
+}
+
+print_apply_result() {
+  case "$A_RESTART" in
+    unchanged) printf 'nothing to apply: %s already holds these settings\n' "$T_FILE" ;;
+    restarted) printf 'applied: wrote %s and restarted %s (%s)\n' "$T_FILE" "$T_UNIT" "$A_STATE" ;;
+    not_running) printf 'saved: wrote %s; %s is not running (%s), the settings apply on its next start\n' "$T_FILE" "$T_UNIT" "$A_STATE" ;;
+    failed)
+      printf 'apply failed: %s\n' "$A_ERROR"
+      if [ "$RB_ATTEMPTED" -eq 1 ]; then
+        if [ "$RB_OK" = 1 ]; then
+          printf 'rollback: restored the previous settings and restarted %s (%s)\n' "$T_UNIT" "$RB_STATE"
+        else
+          printf 'rollback FAILED: %s\n' "$RB_ERROR"
+        fi
+      fi ;;
+  esac
+}
+
+# --- commands ------------------------------------------------------------------
+JSON=0
+CMD_NAME=""
+
+cmd_gpus() {
+  local i inst sep="" list="["
+  CMD_NAME="gpus"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --json) JSON=1 ;;
+      -h | --help) usage; exit 0 ;;
+      *) usage_error "gpus: unknown argument '$1'" ;;
+    esac
+    shift
+  done
+  if ! enumerate_gpus; then
+    if [ "$JSON" -eq 1 ]; then emit_json_bare gpus; fi
+    exit "$EXIT_RC"
+  fi
+  load_bindings
+  flush_scan_warnings
+  if [ "$JSON" -eq 1 ]; then
+    for i in "${!G_IDX[@]}"; do
+      inst=$(bound_instances_of "${G_UUID[$i]}")
+      inst="${inst%% *}"
+      list+="${sep}{\"index\":${G_IDX[$i]},\"uuid\":$(json_str "${G_UUID[$i]}"),\"name\":$(json_str "${G_NAME[$i]}"),\"bound_instance\":$(json_int_or_null "$inst")}"
+      sep=","
+    done
+    printf '{"schema_version":%s,"command":"gpus","ok":true,"gpus":%s],"errors":[],"warnings":%s}\n' \
+      "$SCHEMA_VERSION" "$list" "$(json_warnings)"
+    exit 0
+  fi
+  printf '%-6s %-42s %-26s %s\n' INDEX UUID NAME BOUND
+  for i in "${!G_IDX[@]}"; do
+    inst=$(bound_instances_of "${G_UUID[$i]}")
+    if [ -n "$inst" ]; then inst="nvidia-idle-clock@${inst%% *}.service"; else inst="-"; fi
+    printf '%-6s %-42s %-26s %s\n' "${G_IDX[$i]}" "${G_UUID[$i]}" "${G_NAME[$i]}" "$inst"
+  done
+  exit 0
+}
+
+# Shared option parser for show / set. Fills OPT_*, SET_VAL, SET_UNSET.
+OPT_GPU=""
+OPT_INSTANCE=""
+OPT_MODE=""
+parse_target_opts() { # command args...
+  local cmd="$1" opt val k flag matched
+  shift
+  while [ "$#" -gt 0 ]; do
+    opt="$1"
+    val=""
+    case "$opt" in
+      --*=*) val="${opt#*=}"; opt="${opt%%=*}"; set -- "$opt" "$val" "${@:2}" ;;
+    esac
+    case "$opt" in
+      --json) JSON=1; shift; continue ;;
+      -h | --help) usage; exit 0 ;;
+    esac
+    case "$opt" in
+      --gpu | --instance | --unset | --settle | --idle-seconds | --idle-cap | --min-clk \
+        | --sample-ms | --util-threshold | --cooldown-seconds | --reassert-seconds | --skip-if-low)
+        [ "$#" -ge 2 ] || usage_error "$cmd: option $opt needs a value"
+        val="$2"
+        shift 2 ;;
+      --dry-run | --apply)
+        [ "$cmd" = set ] || usage_error "$cmd: unknown argument '$opt'"
+        if [ -n "$OPT_MODE" ] && [ "$OPT_MODE" != "$opt" ]; then
+          usage_error "set: --dry-run and --apply are mutually exclusive"
+        fi
+        OPT_MODE="$opt"
+        shift
+        continue ;;
+      *) usage_error "$cmd: unknown argument '$opt'" ;;
+    esac
+    case "$opt" in
+      --gpu)
+        [ -z "$OPT_GPU" ] || usage_error "$cmd: --gpu given twice"
+        [ -n "$val" ] || usage_error "$cmd: --gpu needs a value"
+        OPT_GPU="$val" ;;
+      --instance)
+        [ -z "$OPT_INSTANCE" ] || usage_error "$cmd: --instance given twice"
+        case "$val" in
+          '' | *[!0-9]*) usage_error "$cmd: --instance must be the number N of nvidia-idle-clock@N.service" ;;
+        esac
+        [ "${#val}" -le 4 ] || usage_error "$cmd: --instance $val is out of range"
+        OPT_INSTANCE="$((10#$val))" ;;
+      --settle)
+        [ "$cmd" = set ] || usage_error "$cmd: unknown argument '$opt'"
+        case "$val" in '' | *[!0-9]*) usage_error "set: --settle must be whole seconds" ;; esac
+        [ "${#val}" -le 3 ] && [ "$((10#$val))" -le 300 ] || usage_error "set: --settle must be 0..300"
+        SETTLE_S="$((10#$val))" ;;
+      --unset)
+        [ "$cmd" = set ] || usage_error "$cmd: unknown argument '$opt'"
+        if [ "${val,,}" = all ]; then
+          for k in "${KEYS[@]}"; do SET_UNSET[$k]=1; done
+        else
+          k="${val^^}"
+          k="${k//-/_}"
+          is_key "$k" || usage_error "set: --unset $val: not a managed setting (one of: $(all_flags) or all)"
+          SET_UNSET[$k]=1
+        fi ;;
+      *)
+        [ "$cmd" = set ] || usage_error "$cmd: unknown argument '$opt'"
+        matched=""
+        for k in "${KEYS[@]}"; do
+          flag="--$(key_flag "$k")"
+          if [ "$opt" = "$flag" ]; then matched="$k"; break; fi
+        done
+        [ -n "${SET_VAL[$matched]+x}" ] && usage_error "set: $opt given twice"
+        [ -n "$val" ] || usage_error "set: $opt needs a value (use --unset $(key_flag "$matched") to drop it)"
+        SET_VAL[$matched]="$val" ;;
+    esac
+  done
+  for k in "${KEYS[@]}"; do
+    if [ -n "${SET_VAL[$k]+x}" ] && [ -n "${SET_UNSET[$k]+x}" ]; then
+      usage_error "set: --$(key_flag "$k") and --unset $(key_flag "$k") contradict each other"
+    fi
+  done
+  if [ -z "$OPT_GPU" ] && [ -z "$OPT_INSTANCE" ]; then
+    usage_error "$cmd: select the target with --gpu SEL or --instance N"
+  fi
+  if [ "$cmd" = set ] && [ -z "$OPT_MODE" ]; then
+    usage_error "set: say --dry-run (validate only) or --apply (write and restart)"
+  fi
+}
+
+all_flags() {
+  local k out=""
+  for k in "${KEYS[@]}"; do out+="${out:+, }$(key_flag "$k")"; done
+  printf '%s' "$out"
+}
+
+cmd_show() {
+  local rc
+  CMD_NAME="config show"
+  parse_target_opts show "$@"
+  if resolve_target "$OPT_GPU" "$OPT_INSTANCE"; then
+    resolve_current
+    if [ "$CUR_OK" -ne 1 ]; then
+      local i
+      for i in ${CUR_ERR_CODE[@]+"${!CUR_ERR_CODE[@]}"}; do
+        add_error "${CUR_ERR_CODE[$i]}" "current configuration: ${CUR_ERR_MSG[$i]}" "${CUR_ERR_KEY[$i]}" "${CUR_ERR_VALUE[$i]}"
+      done
+    fi
+    for i in ${CUR_WARN[@]+"${!CUR_WARN[@]}"}; do add_warning "${CUR_WARN[$i]}"; done
+    extra_envfile_warning
+  fi
+  rc="$EXIT_RC"
+  if [ "$JSON" -eq 1 ]; then
+    if [ -z "$T_POS" ]; then
+      printf '{"schema_version":%s,"command":"config show","ok":false,"gpu":null,"unit":%s,"config_file":%s,"settings":null,"validation":null,"errors":%s,"warnings":%s}\n' \
+        "$SCHEMA_VERSION" "$(json_unit)" "$(json_file)" "$(json_errors)" "$(json_warnings)"
+    else
+      printf '{"schema_version":%s,"command":"config show","ok":%s,"gpu":%s,"unit":%s,"config_file":%s,"settings":%s,"validation":%s,"errors":%s,"warnings":%s}\n' \
+        "$SCHEMA_VERSION" "$(json_bool "$([ "$rc" -eq 0 ] && echo 1)")" "$(json_gpu "$CUR_MAX_CLK")" \
+        "$(json_unit)" "$(json_file)" "$(json_settings cur)" "$(json_validation "$CUR_OK" cur)" \
+        "$(json_errors)" "$(json_warnings)"
+    fi
+    exit "$rc"
+  fi
+  if [ -n "$T_POS" ]; then
+    print_target
+    print_settings cur
+    if [ "$CUR_OK" -eq 1 ]; then printf '\nvalidation: ok\n'; else printf '\nvalidation: failed\n'; fi
+  fi
+  exit "$rc"
+}
+
+# A drop-in may add its own EnvironmentFile= after ours, which then overrides
+# this tool's settings.
+extra_envfile_warning() {
+  local f seen=0
+  for f in ${U_ENVFILES[@]+"${U_ENVFILES[@]}"}; do
+    if [ "$f" = "$T_FILE" ]; then seen=1; continue; fi
+    if [ "$seen" -eq 1 ]; then
+      add_warning "$T_UNIT also reads $f after $T_FILE; keys set there override $PROG"
+    fi
+  done
+}
+
+cmd_set() {
+  local rc
+  CMD_NAME="config set"
+  parse_target_opts set "$@"
+  # Writing needs the ordinary OS authorization; nothing is resolved, read or
+  # touched for a caller that cannot write.
+  if [ "$OPT_MODE" = --apply ] && [ "$(id -u)" -ne 0 ]; then
+    add_error permission_denied "--apply needs root (run it with sudo); --dry-run works without"
+    if [ "$JSON" -eq 1 ]; then emit_json_bare "config set"; fi
+    exit "$RC_DENIED"
+  fi
+  if resolve_target "$OPT_GPU" "$OPT_INSTANCE"; then
+    QUIET=1
+    resolve_current
+    QUIET=0
+    if [ "$CUR_OK" -ne 1 ]; then
+      add_warning "the current configuration does not validate: ${CUR_ERR_MSG[0]:-unknown error}"
+    fi
+    if [ "$U_SYSTEMD" -eq 1 ] && [ "$U_LOAD" != "not-found" ] && ! unit_reads_config "$T_FILE"; then
+      add_warning "$T_UNIT does not read $T_FILE yet (installed before $PROG); --apply refuses until install.sh is re-run"
+    fi
+    if build_and_validate; then
+      compute_changes
+      extra_envfile_warning
+      if [ "$OPT_MODE" = --apply ]; then apply_config || true; fi
+    else
+      compute_changes
+    fi
+  fi
+  rc=$(apply_rc)
+  emit_set_result "$rc"
+  exit "$rc"
+}
+
+emit_set_result() { # rc
+  local rc="$1" mode=dry_run
+  [ "$OPT_MODE" = --apply ] && mode=apply
+  if [ "$JSON" -eq 1 ]; then
+    if [ -z "$T_POS" ]; then
+      printf '{"schema_version":%s,"command":"config set","mode":%s,"ok":false,"gpu":null,"unit":%s,"config_file":%s,"current":null,"proposed":null,"changes":[],"validation":null,"apply":null,"rollback":null,"errors":%s,"warnings":%s}\n' \
+        "$SCHEMA_VERSION" "$(json_str "$mode")" "$(json_unit)" "$(json_file)" "$(json_errors)" "$(json_warnings)"
+      return
+    fi
+    printf '{"schema_version":%s,"command":"config set","mode":%s,"ok":%s,"gpu":%s,"unit":%s,"config_file":%s,"current":%s,"proposed":%s,"changes":%s,"validation":%s,"apply":%s,"rollback":%s,"errors":%s,"warnings":%s}\n' \
+      "$SCHEMA_VERSION" "$(json_str "$mode")" "$(json_bool "$([ "$rc" -eq 0 ] && echo 1)")" \
+      "$(json_gpu "$NEW_MAX_CLK")" "$(json_unit)" "$(json_file "$([ -e "$T_FILE" ] && echo 1)")" \
+      "$(json_settings cur)" "$(json_settings new)" "$(json_changes)" \
+      "$(json_validation "$NEW_OK")" "$(json_apply)" "$(json_rollback)" \
+      "$(json_errors)" "$(json_warnings)"
+    return
+  fi
+  [ -n "$T_POS" ] || return 0
+  print_target
+  print_changes
+  if [ "$NEW_OK" -eq 1 ]; then printf 'validation: ok\n'; else printf 'validation: failed\n'; fi
+  if [ "$mode" = dry_run ]; then
+    if [ "$NEW_OK" -eq 1 ]; then printf 'dry run: nothing was written\n'; fi
+  else
+    print_apply_result
+  fi
+}
+
+# --- interactive front end ------------------------------------------------------
+# Plain `read`, no TUI dependency. It is only ever entered with a terminal on
+# stdin; everything it changes goes through build_and_validate / apply_config,
+# the same code `config set` runs.
+ask() { # prompt -> REPLY; returns 1 on EOF
+  printf '%s' "$1"
+  IFS= read -r REPLY || { printf '\n'; return 1; }
+  return 0
+}
+
+interactive() {
+  local i n choice k v action
+  CMD_NAME="config"
+  if [ ! -t 0 ]; then
+    usage_error "interactive mode needs a terminal on stdin; for scripts and agents use 'config show' and 'config set' (see --help)"
+  fi
+  if ! enumerate_gpus; then exit "$EXIT_RC"; fi
+  load_bindings
+  flush_scan_warnings
+  n="${#G_IDX[@]}"
+  printf 'GPUs reported by nvidia-smi:\n'
+  for i in "${!G_IDX[@]}"; do
+    v=$(bound_instances_of "${G_UUID[$i]}")
+    if [ -n "$v" ]; then v="bound to nvidia-idle-clock@${v%% *}.service"; else v="not bound yet"; fi
+    printf '  [%s] index %s  %s  %s  (%s)\n' "$(( i + 1 ))" "${G_IDX[$i]}" "${G_NAME[$i]}" "${G_UUID[$i]}" "$v"
+  done
+  while :; do
+    ask "Select a GPU [1-$n, q to quit]: " || exit 0
+    choice="$REPLY"
+    case "$choice" in q | Q) exit 0 ;; esac
+    case "$choice" in '' | *[!0-9]*) printf 'enter a number from 1 to %s\n' "$n"; continue ;; esac
+    if [ "$choice" -lt 1 ] || [ "$choice" -gt "$n" ]; then
+      printf 'enter a number from 1 to %s\n' "$n"
+      continue
+    fi
+    clear_errors
+    QUIET=1
+    WARN_MSG=()
+    if resolve_target "${G_UUID[$(( choice - 1 ))]}" ""; then QUIET=0; break; fi
+    QUIET=0
+    print_validation_errors
+    enumerate_gpus || exit "$EXIT_RC"
+    load_bindings
+  done
+
+  for i in ${WARN_MSG[@]+"${!WARN_MSG[@]}"}; do printf 'warning: %s\n' "${WARN_MSG[$i]}"; done
+  QUIET=1
+  resolve_current
+  QUIET=0
+  printf '\n'
+  print_target
+  print_settings cur
+  if [ "$CUR_OK" -ne 1 ]; then
+    printf '\nthe current configuration does not validate:\n'
+    for i in ${CUR_ERR_MSG[@]+"${!CUR_ERR_MSG[@]}"}; do printf '  %s\n' "${CUR_ERR_MSG[$i]}"; done
+  fi
+
+  while :; do
+    SET_VAL=()
+    SET_UNSET=()
+    printf '\nEnter a new value, press Enter to keep it, or "-" to drop it from %s.\n' "$T_FILE"
+    for k in "${KEYS[@]}"; do
+      ask "  $(printf '%-17s %-46s [%s, %s]: ' "$k" "${KEY_HELP[$k]}" "${CUR_VAL[$k]:-${CUR_RAW[$k]:-?}}" "${CUR_SRC[$k]}")" || exit 0
+      v="$REPLY"
+      v=$(trim "$v")
+      case "$v" in
+        '') ;;
+        -) if [ -n "${CF[$k]+x}" ]; then SET_UNSET[$k]=1; fi ;;
+        *) SET_VAL[$k]="$v" ;;
+      esac
+    done
+    clear_errors
+    WARN_MSG=()
+    QUIET=1
+    build_and_validate
+    QUIET=0
+    compute_changes
+    printf '\n'
+    print_changes
+    if [ "$NEW_OK" -ne 1 ]; then
+      printf 'validation failed:\n'
+      print_validation_errors
+      ask "[e]dit again or [q]uit? " || exit 0
+      case "$REPLY" in e | E) continue ;; *) exit "$RC_INVALID" ;; esac
+    fi
+    printf 'validation: ok\n'
+    for i in ${WARN_MSG[@]+"${!WARN_MSG[@]}"}; do printf 'warning: %s\n' "${WARN_MSG[$i]}"; done
+    if ! has_changes; then
+      ask "nothing to change. [e]dit again or [q]uit? " || exit 0
+      case "$REPLY" in e | E) continue ;; *) exit 0 ;; esac
+    fi
+    printf 'same change without prompts:\n  sudo %s\n' "$(equivalent_command --apply)"
+    if [ "$(id -u)" -ne 0 ]; then
+      printf 'not running as root: re-run with sudo to apply, or use the command above.\n'
+      ask "[e]dit again or [q]uit? " || exit 0
+      case "$REPLY" in e | E) continue ;; *) exit 0 ;; esac
+    fi
+    ask "Apply to $T_UNIT now? [y]es, [e]dit again, [q]uit: " || exit 0
+    action="$REPLY"
+    case "$action" in
+      y | Y | yes)
+        clear_errors
+        QUIET=1
+        apply_config || true
+        QUIET=0
+        print_apply_result
+        if has_errors && [ "$A_RESTART" != failed ]; then print_validation_errors; fi
+        exit "$(apply_rc)" ;;
+      e | E) continue ;;
+      *) printf 'nothing was changed\n'; exit 0 ;;
+    esac
+  done
+}
+
+cmd_config() {
+  CMD_NAME="config"
+  case "${1:-}" in
+    '') interactive ;;
+    -i | --interactive)
+      shift
+      [ "$#" -eq 0 ] || usage_error "config --interactive takes no other arguments"
+      interactive ;;
+    show) shift; cmd_show "$@" ;;
+    set) shift; cmd_set "$@" ;;
+    -h | --help) usage; exit 0 ;;
+    *) usage_error "config: unknown subcommand '$1' (show, set, or none for the interactive editor)" ;;
+  esac
+}
+
+main() {
+  local a
+  # --json is honoured even for a usage error, so an agent always gets JSON.
+  for a in "$@"; do [ "$a" = --json ] && JSON=1; done
+  case "${1:-}" in
+    -h | --help | help) usage; exit 0 ;;
+    -V | --version) printf '%s %s\n' "$PROG" "$VERSION"; exit 0 ;;
+    gpus) shift; cmd_gpus "$@" ;;
+    config) shift; cmd_config "$@" ;;
+    '') usage_error "missing command (gpus or config)" ;;
+    *) usage_error "unknown command '$1'" ;;
+  esac
+}
+
+main "$@"

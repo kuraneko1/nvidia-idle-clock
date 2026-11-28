@@ -33,11 +33,13 @@ jobs:
       - name: ShellCheck
         # Warnings and above; `-s bash` because the shebangs are not enough to
         # pick up bash-only constructs consistently.
-        run: shellcheck -s bash -S warning nvidia-idle-clock install.sh uninstall.sh
+        run: |
+          shellcheck -s bash -S warning nvidia-idle-clock nvidia-idle-clockctl install.sh uninstall.sh
+          shellcheck -s bash -S warning tests/ctl/run.sh tests/ctl/fake-systemctl tests/fake-nvidia-smi
 
       - name: Bash syntax check
         run: |
-          for f in nvidia-idle-clock install.sh uninstall.sh; do
+          for f in nvidia-idle-clock nvidia-idle-clockctl install.sh uninstall.sh; do
             bash -n "$f"
             echo "bash -n: $f ok"
           done
@@ -69,6 +71,12 @@ jobs:
           # Host-specific nvidia-smi guard (docs/z170-v100.ja.md); the tests
           # mock every nvidia-smi call.
           python3 -m unittest -v test_z170_guard_nvidia_smi
+      - name: Run nvidia-idle-clockctl tests
+        run: |
+          # --apply runs as uid 0 in a bwrap user namespace and the interactive
+          # editor under script(1); both groups skip themselves when the
+          # runner cannot provide them. python3 parses the JSON output.
+          bash tests/ctl/run.sh
 
       - name: Run installer tests
         run: |
