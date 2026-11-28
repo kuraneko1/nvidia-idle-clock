@@ -81,8 +81,9 @@ sudo nvidia-smi -i 0 -rgc
 
 ## Choose GPUs
 
-With no argument every detected GPU is used. Pick indices with `sudo ./install.sh 0 1` or
-`sudo ./install.sh --gpus 0,2` (GPU UUIDs are accepted too). One
+With no argument every detected GPU is used, except one that drives a display. Pick indices with
+`sudo ./install.sh 0 1` or `sudo ./install.sh --gpus 0,2` (GPU UUIDs are accepted too). Each
+instance is pinned to its GPU's UUID, so a changed GPU order cannot move it to another card. One
 `nvidia-idle-clock@<index>.service` runs per GPU; change settings per GPU with a
 `systemctl edit` drop-in (→ [Per-GPU assignment](docs/reference.en.md#per-gpu-assignment)).
 

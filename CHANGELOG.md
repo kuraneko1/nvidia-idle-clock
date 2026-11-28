@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **installer:** every installed instance is pinned to its GPU's UUID with the drop-in
+  `nvidia-idle-clock@<N>.service.d/00-gpu-uuid.conf`. The template's `GPU=%i` is only an enumeration
+  position, so after a card was added, removed or re-enumerated an instance could clamp a different
+  card; now it follows its card, or fails when that card is gone. Instances whose drop-ins already
+  set `GPU=` are left alone, and a later drop-in still overrides the pin.
+- **installer:** without a GPU argument, a GPU that drives a display (`display_active=Enabled`) is no
+  longer selected; pass it explicitly to include it. An explicitly selected display GPU is warned
+  about.
+
 ## [0.2.4] - 2026-10-22
 
 Documentation release: the README now states its limits and its footguns up front. No code change.

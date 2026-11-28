@@ -82,8 +82,9 @@ sudo nvidia-smi -i 0 -rgc
 
 ## GPU を選ぶ
 
-引数なしなら検出した全 GPU。`sudo ./install.sh 0 1` や `sudo ./install.sh --gpus 0,2` で
-index を選べる (GPU UUID も可)。GPU ごとに `nvidia-idle-clock@<index>.service` が 1 つ動き、
+引数なしなら検出した全 GPU (画面を表示している GPU は除く)。`sudo ./install.sh 0 1` や
+`sudo ./install.sh --gpus 0,2` で index を選べる (GPU UUID も可)。各インスタンスは GPU の UUID に
+固定されるので、GPU の順番が変わっても別のカードに移らない。GPU ごとに `nvidia-idle-clock@<index>.service` が 1 つ動き、
 設定は `systemctl edit` の drop-in で変える (→ [GPU ごとの割り当て](docs/reference.ja.md#gpu-ごとの割り当て))。
 
 ## 必要なもの
