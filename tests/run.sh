@@ -319,6 +319,10 @@ wait_for_count() { # file fixed-string expected tenths
   return 1
 }
 
+# Wall-clock milliseconds, for cases that time the daemon. GNU date is part of
+# the coreutils requirement in CONTRIBUTING.md.
+ms_now() { date +%s%3N; }
+
 # The utilization stream child must not outlive the daemon (issue #7). The fake
 # records its own PID on every stream start. Polled, because after a SIGKILL the
 # child can only notice that its reader vanished on the next write.
@@ -495,6 +499,79 @@ case_config_cap_nonnumeric() {
   assert_rc "IDLE_CAP=abc exits 2" 2 "$RUN_RC"
   assert_has "IDLE_CAP=abc is rejected as non-numeric" "$OUT" "not a non-negative integer"
   assert_no_gpu_calls "IDLE_CAP=abc never runs nvidia-smi"
+}
+
+# --- leading zeros are decimal, not octal -----------------------------------
+# Validation compares with `[ -lt ]`, which is decimal, but $(( )) reads a
+# leading zero as octal: 010 meant 8 and 09 killed the daemon on its first
+# sample, right after "started" and without a diagnostic. need_uint now stores
+# the decimal value back, so every later use sees the number that was written.
+case_config_leading_zeros_dry_run() {
+  new_case cfg-leading-zeros
+  run_cli IDLE_SECONDS=030 SAMPLE_MS=0200 MIN_CLK=0135 IDLE_CAP=0135 \
+    UTIL_THRESHOLD=010 REASSERT_SECONDS=030 COOLDOWN_SECONDS=060 SKIP_IF_LOW=01 \
+    -- --dry-run
+  assert_rc "zero-padded knobs pass validation" 0 "$RUN_RC"
+  assert_has "--dry-run shows zero-padded knobs as decimal" "$OUT" \
+    'msg="dry run" gpu=0 min_mhz=135 cap_mhz=135 idle_s=30 sample_ms=200'
+  assert_has "--dry-run plans with the decimal values" "$OUT" \
+    'after_idle_s=30 util_threshold_pct=10 min_mhz=135 cap_mhz=135 skip_if_low=1 cooldown_s=60'
+  assert_count "--dry-run with zero-padded knobs never locks clocks" "$ARGV" ' -lgc ' 0
+}
+
+# SKIP_IF_LOW is compared as a string in the loop, so "01" used to turn the
+# skip off silently and clamp a GPU that already idles low.
+case_skip_if_low_leading_zero() {
+  new_case skip-if-low-padded
+  start_daemon IDLE_SECONDS=0 SAMPLE_MS=50 SKIP_IF_LOW=01 FAKE_CLOCK_IDLE=135
+  stop_daemon 1.0
+  assert_rc "SKIP_IF_LOW=01 starts and stops cleanly" 0 "$RUN_RC"
+  assert_has "SKIP_IF_LOW=01 is reported as 1" "$OUT" 'skip_if_low=1 '
+  assert_count "SKIP_IF_LOW=01 skips a GPU that already idles low" "$ARGV" ' -lgc ' 0
+}
+
+# The idle timer starts after the daemon does, so the clamp can only be logged
+# IDLE_SECONDS or more after start_daemon, however slow the host: that lower
+# bound is the assertion. Read as octal, 010 clamped after ~8.3 s.
+check_idle_clamp_after() { # IDLE_SECONDS-as-written expected-decimal-seconds
+  local raw="$1" secs="$2" t0 elapsed
+  t0=$(ms_now)
+  start_daemon IDLE_SECONDS="$raw" SAMPLE_MS=50 SKIP_IF_LOW=1
+  if ! wait_for_count "$OUT" 'msg="started"' 1 50; then
+    fail "IDLE_SECONDS=$raw starts" "no start line within 5 s"
+    stop_daemon 0.1
+    return
+  fi
+  # The octal bug fired on the first sample; 1 s is twenty of them.
+  sleep 1.0
+  if ! kill -0 "$RUN_PID" 2>/dev/null; then
+    fail "IDLE_SECONDS=$raw keeps the daemon running" \
+      "it exited: $(grep -F 'msg="exit"' "$OUT")"
+    stop_daemon 0
+    return
+  fi
+  pass "IDLE_SECONDS=$raw keeps the daemon running"
+  assert_has "IDLE_SECONDS=$raw starts with idle_s=$secs" "$OUT" "idle_s=$secs sample_ms=50"
+  if ! wait_for_count "$OUT" 'msg="clamp verified"' 1 $(( secs * 10 + 30 )); then
+    fail "IDLE_SECONDS=$raw clamps an idle GPU" "no clamp within $(( secs + 4 )) s of the start"
+    stop_daemon 0.1
+    return
+  fi
+  elapsed=$(( $(ms_now) - t0 ))
+  assert_ge "IDLE_SECONDS=$raw waits $secs s before the clamp (ms)" "$(( secs * 1000 ))" "$elapsed"
+  assert_count "IDLE_SECONDS=$raw clamps once" "$ARGV" ' -lgc ' 1
+  stop_daemon 0.2
+  assert_rc "IDLE_SECONDS=$raw stops cleanly" 0 "$RUN_RC"
+}
+
+case_idle_seconds_09() {
+  new_case idle-seconds-09
+  check_idle_clamp_after 09 9
+}
+
+case_idle_seconds_010() {
+  new_case idle-seconds-010
+  check_idle_clamp_after 010 10
 }
 
 # --- #15: nvidia-smi is discoverable ---------------------------------------
@@ -1365,6 +1442,10 @@ case_config_skip_if_low
 case_config_range_order
 case_config_cap_above_max
 case_config_cap_nonnumeric
+case_config_leading_zeros_dry_run
+case_skip_if_low_leading_zero
+case_idle_seconds_09
+case_idle_seconds_010
 case_nvsmi_missing
 case_nvsmi_from_path
 case_clamp_verified
