@@ -321,7 +321,15 @@ wait_for_count() { # file fixed-string expected tenths
 
 # Wall-clock milliseconds, for cases that time the daemon. GNU date is part of
 # the coreutils requirement in CONTRIBUTING.md.
-ms_now() { date +%s%3N; }
+# Milliseconds on a monotonic clock (/proc/uptime, 10 ms resolution). A wall
+# clock can be stepped while a case waits: on a CI runner, date(1) once measured
+# 9579 ms for a wait that the job log timed at about 10.4 s.
+mono_ms() {
+  local up=""
+  read -r up _ < /proc/uptime
+  up="${up/./}"
+  printf '%s' "$(( 10#$up * 10 ))"
+}
 
 # The utilization stream child must not outlive the daemon (issue #7). The fake
 # records its own PID on every stream start. Polled, because after a SIGKILL the
@@ -532,10 +540,12 @@ case_skip_if_low_leading_zero() {
 
 # The idle timer starts after the daemon does, so the clamp can only be logged
 # IDLE_SECONDS or more after start_daemon, however slow the host: that lower
-# bound is the assertion. Read as octal, 010 clamped after ~8.3 s.
+# bound is the assertion. Read as octal, 010 clamped after ~8.3 s. The bound
+# allows 0.5 s for the 10 ms clock resolution and the daemon's own wall clock
+# (EPOCHREALTIME), and still tells 10 s from 8.3 s.
 check_idle_clamp_after() { # IDLE_SECONDS-as-written expected-decimal-seconds
   local raw="$1" secs="$2" t0 elapsed
-  t0=$(ms_now)
+  t0=$(mono_ms)
   start_daemon IDLE_SECONDS="$raw" SAMPLE_MS=50 SKIP_IF_LOW=1
   if ! wait_for_count "$OUT" 'msg="started"' 1 50; then
     fail "IDLE_SECONDS=$raw starts" "no start line within 5 s"
@@ -557,8 +567,8 @@ check_idle_clamp_after() { # IDLE_SECONDS-as-written expected-decimal-seconds
     stop_daemon 0.1
     return
   fi
-  elapsed=$(( $(ms_now) - t0 ))
-  assert_ge "IDLE_SECONDS=$raw waits $secs s before the clamp (ms)" "$(( secs * 1000 ))" "$elapsed"
+  elapsed=$(( $(mono_ms) - t0 ))
+  assert_ge "IDLE_SECONDS=$raw waits $secs s before the clamp (ms)" "$(( secs * 1000 - 500 ))" "$elapsed"
   assert_count "IDLE_SECONDS=$raw clamps once" "$ARGV" ' -lgc ' 1
   stop_daemon 0.2
   assert_rc "IDLE_SECONDS=$raw stops cleanly" 0 "$RUN_RC"
