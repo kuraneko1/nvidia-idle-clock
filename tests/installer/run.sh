@@ -156,7 +156,24 @@ case "${1:-}" in
     esac
     ;;
   list-units)
+    [ -n "${FAKE_LIST_UNITS_FAIL:-}" ] && exit 1
+    # Like systemd, --state=active lists only the units that is-active above
+    # reports as active; without it every FAKE_UNITS entry is listed.
+    only_active=0
+    case " $* " in
+      *" --state=active "*) only_active=1 ;;
+    esac
     for u in ${FAKE_UNITS:-}; do
+      if [ "$only_active" -eq 1 ]; then
+        if [ -n "${SHIM_STATE_DIR:-}" ]; then
+          [ -e "$SHIM_STATE_DIR/active/$u" ] || continue
+        else
+          case " ${FAKE_ACTIVE_UNITS:-} " in
+            *" $u "*) ;;
+            *) continue ;;
+          esac
+        fi
+      fi
       printf '%s loaded active running test\n' "$u"
     done
     exit 0
@@ -712,13 +729,34 @@ LOG="$(shim_log)"
 assert_not_contains "$LOG" "disable --now" "uninstall --dry-run does not disable units"
 assert_not_contains "$LOG" "-rgc" "uninstall --dry-run does not release clocks"
 
+# The release plan follows the state markers, not the GPU list: GPU 1 carries
+# a marker, GPU 0 has an instance but no marker and is not planned.
+reset_shim_log
+mkdir -p "$WORK/state-dry"
+: >"$WORK/state-dry/gpu1.locked"
+export FAKE_UNITS="nvidia-idle-clock@0.service"
+export STATE_DIR="$WORK/state-dry"
+run_uninstall --dry-run
+unset FAKE_UNITS STATE_DIR
+assert_rc 0 "uninstall --dry-run without --keep-clocks exits 0"
+assert_contains "$OUT" 'would release clock lock" gpu="1"' "uninstall --dry-run plans the release of a marked GPU"
+assert_not_contains "$OUT" 'gpu="0"' "uninstall --dry-run does not plan a GPU without a marker"
+assert_not_contains "$(shim_log)" "-rgc" "uninstall --dry-run does not release clocks"
+assert_not_contains "$(shim_log)" "--query-gpu" "uninstall --dry-run does not enumerate GPUs to reset"
+if [ -e "$WORK/state-dry/gpu1.locked" ]; then
+  ok "uninstall --dry-run keeps the state marker"
+else
+  bad "uninstall --dry-run keeps the state marker"
+fi
+
 reset_shim_log
 export FAKE_UNITS="nvidia-idle-clock@0.service"
+export STATE_DIR="$WORK/state-dry-empty"
 run_uninstall --dry-run
-unset FAKE_UNITS
-assert_rc 0 "uninstall --dry-run without --keep-clocks exits 0"
-assert_contains "$OUT" "would release clock lock" "uninstall --dry-run plans the clock release"
-assert_not_contains "$(shim_log)" "-rgc" "uninstall --dry-run does not release clocks"
+unset FAKE_UNITS STATE_DIR
+assert_rc 0 "uninstall --dry-run without a state marker exits 0"
+assert_contains "$OUT" "no state marker, no -rgc planned" "uninstall --dry-run without a marker plans no release"
+assert_not_contains "$OUT" "would release clock lock" "uninstall --dry-run without a marker plans no -rgc"
 
 if [ "$(id -u)" -ne 0 ]; then
   reset_shim_log
@@ -736,6 +774,11 @@ if [ "$BWRAP_OK" -ne 1 ]; then
     "failed install rolls back" \
     "failed install restores the previous file" \
     "failed restart does not roll back" \
+    "upgrade restarts an active instance outside the GPU list" \
+    "dry-run plans the restart of an instance outside the GPU list" \
+    "failed restart of an instance outside the GPU list fails the install" \
+    "unlistable instances are warned about" \
+    "rollback leaves instances outside the GPU list alone" \
     "unchanged payload does not restart" \
     "rollback leaves a pre-existing instance alone" \
     "rollback undoes only the new enable" \
@@ -746,8 +789,11 @@ if [ "$BWRAP_OK" -ne 1 ]; then
     "a checksum mismatch rolls back" \
     "install clears a stale keep-clocks marker" \
     "uninstall removes files and releases clocks" \
+    "uninstall resets only GPUs with a state marker" \
+    "uninstall resets nothing when no marker is left" \
     "uninstall --dry-run plans the removal" \
     "uninstall fails when -rgc fails" \
+    "uninstall fails when a marker is left and nvidia-smi is missing" \
     "uninstall --keep-clocks skips -rgc" \
     "uninstall --keep-clocks writes the marker before the stop" \
     "uninstall --keep-clocks failure removes the marker" \
@@ -1037,14 +1083,90 @@ export FAKE_RESTART_FAIL_UNIT="nvidia-idle-clock@0.service"'
     "failed try-restart keeps the new daemon installed"
   assert_not_contains "$LOG" "systemctl disable --now" "failed try-restart does not roll back"
 
-  # #22: with an identical payload there is nothing to restart. The sandbox has
-  # no nvidia-idle-clockctl yet, so this also proves that installing the tool
+  # #22: every active instance runs the one installed daemon, so a changed
+  # payload restarts an instance outside this run's GPU list too ("install.sh
+  # 0" next to a running @1). @2 is loaded but not active: try-restart would
+  # be a no-op, and it is not even attempted. Neither is enabled or stopped.
+  new_sandbox upgrade-other
+  printf '#!/bin/sh\n# old version\nexit 0\n' >"$SB/usr_local_sbin/nvidia-idle-clock"
+  chmod 0755 "$SB/usr_local_sbin/nvidia-idle-clock"
+  write_inner_install "$SB/out/inner.sh" "0" \
+    'export FAKE_UNITS="nvidia-idle-clock@0.service nvidia-idle-clock@1.service nvidia-idle-clock@2.service"
+export FAKE_ACTIVE_UNITS="nvidia-idle-clock@0.service nvidia-idle-clock@1.service"'
+  run_in_sandbox "$SB" "$SB/out/inner.sh"
+  LOG="$(bwrap_log)"
+  assert_rc 0 "upgrade with an instance outside the GPU list exits 0"
+  assert_contains "$OUT" 'other active instances share the daemon" units="nvidia-idle-clock@1.service"' \
+    "the active instance outside the GPU list is captured"
+  assert_contains "$LOG" "systemctl try-restart nvidia-idle-clock@0.service" "the selected instance is try-restarted"
+  assert_contains "$LOG" "systemctl try-restart nvidia-idle-clock@1.service" \
+    "an active instance outside the GPU list is try-restarted"
+  assert_contains "$OUT" "not in this run's GPU list" "the extra restart is explained"
+  assert_not_contains "$LOG" "try-restart nvidia-idle-clock@2.service" "an inactive instance is not restarted"
+  assert_not_contains "$LOG" "enable --now nvidia-idle-clock@1.service" "the instance outside the GPU list is not enabled"
+  assert_not_contains "$LOG" "disable --now nvidia-idle-clock@1.service" "the instance outside the GPU list is not stopped"
+
+  new_sandbox upgrade-other-dry
+  printf '#!/bin/sh\n# old version\nexit 0\n' >"$SB/usr_local_sbin/nvidia-idle-clock"
+  chmod 0755 "$SB/usr_local_sbin/nvidia-idle-clock"
+  write_inner_install "$SB/out/inner.sh" "--dry-run 0" \
+    'export FAKE_UNITS="nvidia-idle-clock@0.service nvidia-idle-clock@1.service"
+export FAKE_ACTIVE_UNITS="nvidia-idle-clock@1.service"'
+  run_in_sandbox "$SB" "$SB/out/inner.sh"
+  LOG="$(bwrap_log)"
+  assert_rc 0 "dry-run with an instance outside the GPU list exits 0"
+  assert_contains "$OUT" 'would restart" unit="nvidia-idle-clock@1.service' \
+    "dry-run plans the restart of an instance outside the GPU list"
+  assert_not_contains "$LOG" "try-restart" "dry-run restarts nothing"
+
+  new_sandbox upgrade-other-fail
+  printf '#!/bin/sh\n# old version\nexit 0\n' >"$SB/usr_local_sbin/nvidia-idle-clock"
+  chmod 0755 "$SB/usr_local_sbin/nvidia-idle-clock"
+  write_inner_install "$SB/out/inner.sh" "0" \
+    'export FAKE_UNITS="nvidia-idle-clock@1.service"
+export FAKE_ACTIVE_UNITS="nvidia-idle-clock@1.service"
+export FAKE_RESTART_FAIL_UNIT="nvidia-idle-clock@1.service"'
+  run_in_sandbox "$SB" "$SB/out/inner.sh"
+  LOG="$(bwrap_log)"
+  assert_nonzero_rc "failed restart of an instance outside the GPU list fails the install"
+  assert_contains "$ERR" 'still running the old code" unit="nvidia-idle-clock@1.service' \
+    "the instance left on the old code is named"
+  assert_not_contains "$LOG" "systemctl disable --now" "a failed extra restart does not roll back"
+
+  # Without the list the installer cannot know about such an instance: say so
+  # instead of implying that everything runs the new code.
+  new_sandbox upgrade-other-unknown
+  printf '#!/bin/sh\n# old version\nexit 0\n' >"$SB/usr_local_sbin/nvidia-idle-clock"
+  chmod 0755 "$SB/usr_local_sbin/nvidia-idle-clock"
+  write_inner_install "$SB/out/inner.sh" "0" 'export FAKE_LIST_UNITS_FAIL=1'
+  run_in_sandbox "$SB" "$SB/out/inner.sh"
+  assert_rc 0 "an unlistable instance set does not fail the install"
+  assert_contains "$ERR" "could not list the other active instances" "unlistable instances are warned about"
+
+  # #46: rollback only undoes this run. An active instance outside the GPU
+  # list is neither stopped, disabled nor restarted when the install fails.
+  new_sandbox rollback-other
+  write_inner_install "$SB/out/inner.sh" "0" \
+    'export FAKE_UNITS="nvidia-idle-clock@1.service"
+export FAKE_ACTIVE_UNITS="nvidia-idle-clock@1.service"
+export FAKE_ENABLE_FAIL_UNIT="nvidia-idle-clock@0.service"'
+  run_in_sandbox "$SB" "$SB/out/inner.sh"
+  LOG="$(bwrap_log)"
+  assert_nonzero_rc "failed enable next to an instance outside the GPU list exits non-zero"
+  assert_contains "$ERR" "rolling back" "the rollback next to an instance outside the GPU list is announced"
+  assert_not_contains "$LOG" "nvidia-idle-clock@1.service" \
+    "rollback leaves instances outside the GPU list alone"
+
+  # #22: with an identical payload there is nothing to restart, not even an
+  # active instance outside this run's GPU list. The sandbox has no
+  # nvidia-idle-clockctl yet, so this also proves that installing the tool
   # alone restarts nothing (#59).
   new_sandbox unchanged
   cp -p "$ROOT_DIR/nvidia-idle-clock" "$SB/usr_local_sbin/nvidia-idle-clock"
   cp -p "$ROOT_DIR/nvidia-idle-clock@.service" "$SB/etc_systemd/nvidia-idle-clock@.service"
   write_inner_install "$SB/out/inner.sh" "0" \
-    'export FAKE_ACTIVE_UNITS="nvidia-idle-clock@0.service"'
+    'export FAKE_ACTIVE_UNITS="nvidia-idle-clock@0.service nvidia-idle-clock@1.service"
+export FAKE_UNITS="nvidia-idle-clock@0.service nvidia-idle-clock@1.service"'
   run_in_sandbox "$SB" "$SB/out/inner.sh"
   LOG="$(bwrap_log)"
   assert_rc 0 "reinstall with identical payload exits 0"
@@ -1083,11 +1205,20 @@ export FAKE_RESTART_FAIL_UNIT="nvidia-idle-clock@0.service"'
 
   printf '\n== uninstall.sh: removal and clock release (bwrap sandbox) ==\n'
 
+  # The shim cannot run the daemon or ExecStopPost, so a marker that is still
+  # there after "disable --now" stands for a stop that could not release
+  # GPU 0. GPU 1 has neither a marker nor an instance (only "install.sh 0" was
+  # used): a lock on it belongs to another tool or user and must survive the
+  # uninstall (#20).
   new_sandbox uninstall
   printf '#!/usr/bin/env bash\nexit 0\n' >"$SB/usr_local_sbin/nvidia-idle-clock"
   printf '#!/usr/bin/env bash\nexit 0\n' >"$SB/usr_local_sbin/nvidia-idle-clockctl"
   printf '[Unit]\nDescription=unit\n' >"$SB/etc_systemd/nvidia-idle-clock@.service"
   dropin_dirs "$SB"
+  mkdir -p "$SB/state"
+  : >"$SB/state/gpu0.locked"
+  : >"$SB/state/gpu0.lock"
+  : >"$SB/state/gpuX.locked"
   mkdir -p "$SB/nidc-config"
   printf 'GPU=GPU-00000000-1111-2222-3333-444444444444\n' >"$SB/nidc-config/instance-0.env"
   write_inner_uninstall "$SB/out/inner.sh" "" 'export FAKE_UNITS="nvidia-idle-clock@0.service"
@@ -1098,8 +1229,16 @@ export NIDC_CONFIG_DIR='"'$SB/nidc-config'"
   assert_contains "$OUT" "uninstall complete" "uninstall reports success"
   assert_contains "$LOG" "systemctl disable --now nvidia-idle-clock@0.service" "instance is stopped"
   assert_contains "$LOG" "systemctl daemon-reload" "daemon-reload is called"
-  assert_contains "$LOG" "nvidia-smi -i 0 -rgc" "clock lock of GPU 0 is released"
-  assert_contains "$LOG" "nvidia-smi -i 1 -rgc" "clock lock of GPU 1 is released"
+  assert_contains "$LOG" "nvidia-smi -i 0 -rgc" "a GPU whose marker outlived the stop is released"
+  assert_not_contains "$LOG" "nvidia-smi -i 1 -rgc" "a GPU without a marker or an instance is not reset"
+  assert_count "$LOG" "-rgc" 1 "exactly one GPU is reset"
+  assert_not_contains "$LOG" "--query-gpu" "the release does not enumerate every GPU"
+  assert_contains "$ERR" "ignoring a state file that is not a GPU marker" "a non-numeric marker is ignored"
+  if [ -e "$SB/state/gpu0.locked" ]; then
+    bad "the marker of a released GPU is removed"
+  else
+    ok "the marker of a released GPU is removed"
+  fi
   assert_contains "$OUT" "verified removal" "removal is verified"
   for name in nvidia-idle-clock nvidia-idle-clockctl nvidia-idle-clock@.service \
               nvidia-idle-clock@.service.d nvidia-idle-clock@0.service.d; do
@@ -1114,6 +1253,22 @@ export NIDC_CONFIG_DIR='"'$SB/nidc-config'"
   else
     ok "uninstall removes the nvidia-idle-clockctl settings"
   fi
+
+  # #20: both instances were found and stopped and each stop released its own
+  # clamp (no marker is left), so the uninstaller resets nothing. An instance
+  # alone is no reason to reset its GPU.
+  new_sandbox uninstall-no-marker
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$SB/usr_local_sbin/nvidia-idle-clock"
+  printf '[Unit]\nDescription=unit\n' >"$SB/etc_systemd/nvidia-idle-clock@.service"
+  write_inner_uninstall "$SB/out/inner.sh" "" \
+    'export FAKE_UNITS="nvidia-idle-clock@0.service nvidia-idle-clock@1.service"'
+  run_in_sandbox "$SB" "$SB/out/inner.sh"
+  LOG="$(bwrap_log)"
+  assert_rc 0 "uninstall without a state marker exits 0"
+  assert_contains "$LOG" "systemctl disable --now nvidia-idle-clock@1.service" "both instances are stopped"
+  assert_not_contains "$LOG" "-rgc" "a stopped instance without a marker gets no -rgc"
+  assert_contains "$OUT" "no clock lock left to release" "the empty release is reported"
+  assert_contains "$OUT" "uninstall complete" "uninstall without a marker reports success"
 
   # The drop-ins of an installed instance must be planned and removed too.
   new_sandbox uninstall-dry
@@ -1131,9 +1286,12 @@ export NIDC_CONFIG_DIR='"'$SB/nidc-config'"
     bad "uninstall --dry-run removes nothing"
   fi
 
-  # #14: a failed -rgc must not be reported as "released".
+  # #14: a failed -rgc must not be reported as "released". The marker that the
+  # stop left behind stays, so a later run (or a reinstall) can retry.
   new_sandbox uninstall-rgc
   printf '#!/usr/bin/env bash\nexit 0\n' >"$SB/usr_local_sbin/nvidia-idle-clock"
+  mkdir -p "$SB/state"
+  : >"$SB/state/gpu0.locked"
   write_inner_uninstall "$SB/out/inner.sh" "" \
     'export FAKE_UNITS="nvidia-idle-clock@0.service"
 export FAKE_RGC_RC=6'
@@ -1142,6 +1300,30 @@ export FAKE_RGC_RC=6'
   assert_contains "$ERR" "could not release the clock lock" "failed -rgc is reported"
   assert_not_contains "$OUT" "uninstall complete" "failed -rgc does not claim success"
   assert_contains "$ERR" "uninstall incomplete" "failed -rgc is summarised"
+  if [ -e "$SB/state/gpu0.locked" ]; then
+    ok "failed -rgc keeps the state marker"
+  else
+    bad "failed -rgc keeps the state marker"
+  fi
+
+  # A marker means a clamp may still be in place; without nvidia-smi it cannot
+  # be released, so the uninstall must not report success. PATH holds only the
+  # systemctl shim and the few tools uninstall.sh needs, never nvidia-smi.
+  new_sandbox uninstall-nosmi
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$SB/usr_local_sbin/nvidia-idle-clock"
+  mkdir -p "$SB/state" "$SB/nosmi"
+  : >"$SB/state/gpu0.locked"
+  make_systemctl_shim "$SB/nosmi"
+  for tool in bash basename id rm mkdir chmod cat; do
+    ln -s "$(command -v "$tool")" "$SB/nosmi/$tool"
+  done
+  write_inner_uninstall "$SB/out/inner.sh" "" \
+    "export PATH='$SB/nosmi'
+export FAKE_UNITS='nvidia-idle-clock@0.service'"
+  run_in_sandbox "$SB" "$SB/out/inner.sh"
+  assert_nonzero_rc "a marker without nvidia-smi makes the uninstall fail"
+  assert_contains "$ERR" "nvidia-smi not found; cannot release" "the missing nvidia-smi is reported"
+  assert_not_contains "$OUT" "uninstall complete" "a marker without nvidia-smi does not claim success"
 
   # #48: --keep-clocks must create the marker before the first stop, because
   # the daemon's shutdown and ExecStopPost --unlock release the clamp from
@@ -1149,6 +1331,9 @@ export FAKE_RGC_RC=6'
   # every disable call instead of running the real daemon.
   new_sandbox uninstall-keep
   printf '#!/usr/bin/env bash\nexit 0\n' >"$SB/usr_local_sbin/nvidia-idle-clock"
+  # The stop keeps the clamp and its marker; --keep-clocks must leave both.
+  mkdir -p "$SB/state"
+  : >"$SB/state/gpu0.locked"
   write_inner_uninstall "$SB/out/inner.sh" "--keep-clocks" \
     'export FAKE_UNITS="nvidia-idle-clock@0.service"
 export STATE_DIR="'"$SB"'/state"
@@ -1163,6 +1348,11 @@ export TEST_MARKER="'"$SB"'/state/keep-clocks"'
     "the keep-clocks marker exists before the first disable --now"
   assert_equal "$(file_mode "$SB/state/keep-clocks")" "600" "the keep-clocks marker is mode 0600"
   assert_equal "$(file_mode "$SB/state")" "700" "the state directory is mode 0700"
+  if [ -e "$SB/state/gpu0.locked" ]; then
+    ok "--keep-clocks keeps the GPU state marker"
+  else
+    bad "--keep-clocks keeps the GPU state marker"
+  fi
 
   # #48: a failed run must remove the marker again, so a later stop behaves
   # normally instead of silently keeping a clamp nobody asked to keep.
