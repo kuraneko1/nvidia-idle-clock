@@ -20,6 +20,14 @@ and this project adheres to
   `nvidia-idle-clock@1` drop-in uses to skip the PG500-216 for a boot in which it does not
   enumerate, and the Xid 79 incident.
 - **ci:** the z170 guard's unit tests run in CI.
+- **daemon:** numeric knobs with leading zeros are now used as the decimal number that was
+  written. Validation accepted them, but bash arithmetic read them as octal: `IDLE_SECONDS=09`
+  passed `--dry-run` and then exited 1 on the first sample right after `msg="started"`, with no
+  diagnostic (a restart loop under `Restart=on-failure`), and `IDLE_SECONDS=010` clamped after
+  8 s instead of 10 s. `SAMPLE_MS`, `REASSERT_SECONDS`, `COOLDOWN_SECONDS`, `MIN_CLK`, `IDLE_CAP`,
+  `UTIL_THRESHOLD` and `SKIP_IF_LOW` (where `01` silently disabled the skip) are normalized the
+  same way, and `--dry-run` and the start line show the normalized value. Existing drop-ins such
+  as `IDLE_SECONDS=030` keep working and now mean 30 s.
 
 ## [0.2.4] - 2026-10-22
 
