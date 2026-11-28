@@ -19,6 +19,13 @@ README から移した長いリファレンス。クイックインストール�
   - [手動インストール](#手動インストール)
 - [デーモンのコマンドライン](#デーモンのコマンドライン)
 - [GPU ごとの割り当て](#gpu-ごとの割り当て)
+- [設定ツール (nvidia-idle-clockctl)](#設定ツール-nvidia-idle-clockctl)
+  - [対話モード](#対話モード)
+  - [非対話 (スクリプト・エージェント)](#非対話-スクリプトエージェント)
+  - [設定の保存先と優先順位](#設定の保存先と優先順位)
+  - [GPU の同一性](#gpu-の同一性)
+  - [適用とロールバック](#適用とロールバック)
+  - [JSON 出力](#json-出力)
 - [アンインストール](#アンインストール)
 - [実測データ](#実測データ)
   - [アイドル消費電力](#アイドル消費電力)
@@ -228,6 +235,7 @@ systemd の動作、ソースファイルの存在を確認し、引数エラー
 
 ```
 usage: nvidia-idle-clock [-h|--help] [-V|--version] [-n|--dry-run] [-u|--unlock]
+                         [--print-config]
 ```
 
 | オプション | 動作 |
@@ -236,6 +244,7 @@ usage: nvidia-idle-clock [-h|--help] [-V|--version] [-n|--dry-run] [-u|--unlock]
 | `-V`, `--version` | `nvidia-idle-clock 0.2.4` を表示して終了 |
 | `-n`, `--dry-run` | 設定を検証し、解決後のプランを表示して終了。`-lgc` / `-rgc` は呼ばない |
 | `-u`, `--unlock` | マーカーのある GPU だけを `-rgc` で解除して終了 (下記) |
+| `--print-config` | `--dry-run` と同じ検証の後、解決後の設定を `KEY=VALUE` 行で stdout に出して終了 (ログは stderr)。[nvidia-idle-clockctl](#設定ツール-nvidia-idle-clockctl) の検証バックエンド |
 | なし | フォアグラウンドでデーモンとして動く (systemd `Type=simple`) |
 
 `--help` / `--version` は設定検証より前に、`--dry-run` は設定検証と対象 GPU の解決の後、
@@ -262,7 +271,7 @@ level=info msg="would unlock on use or exit" gpu=0 trigger=util,exit,startup onl
 
 | code | 意味 |
 |---|---|
-| `0` | 正常停止 (SIGTERM / SIGINT)、または `--help` / `--version` / `--dry-run` / `--unlock` の成功 |
+| `0` | 正常停止 (SIGTERM / SIGINT)、または `--help` / `--version` / `--dry-run` / `--unlock` / `--print-config` の成功 |
 | `1` | 実行時エラー (対象 GPU なし、`nvidia-smi` が見つからない、ストリーム停止、解除失敗など) |
 | `2` | 設定値の不正、または不明な引数 |
 | `3` | 対象 GPU を既に別のインスタンスが管理している (何も触っていない) |
@@ -275,7 +284,9 @@ exit 2、`nvidia-smi` が見つからなければ exit 1 で終了する。exit 
 ## GPU ごとの割り当て
 
 インスタンス名がそのまま対象 GPU (`nvidia-smi` index) になる。
-任意の GPU に割り当てたい場合や、GPU ごとに違う設定にしたい場合は drop-in で上書きする。
+GPU ごとに違う設定にする一番簡単な方法は [nvidia-idle-clockctl](#設定ツール-nvidia-idle-clockctl)
+で、インスタンスを GPU の UUID に固定する処理も行う。任意の GPU に割り当てたい場合や、設定を
+手で管理したい場合は drop-in で上書きする。
 
 ```bash
 sudo systemctl edit nvidia-idle-clock@0.service
@@ -304,6 +315,158 @@ GPU index なので、通常は重複しない。
 | `nvidia-idle-clock@0.service` | 0 | 既定 (`IDLE_CAP=135`) |
 | `nvidia-idle-clock@1.service` | 1 | drop-in で `IDLE_SECONDS=120` など |
 
+## 設定ツール (nvidia-idle-clockctl)
+
+`install.sh` は `/usr/local/sbin/nvidia-idle-clockctl` も入れる。**1 インスタンス**の設定を編集・
+検証・適用するツールで、`nvidia-idle-clock` 本体は制御ループのまま変わらない。同じバックエンドを
+人向けの対話エディタと、スクリプトやエージェント向けの非対話 CLI (JSON 出力) の 2 つが使う
+(MCP ラッパーを足す場合もこの CLI を呼べばよい)。
+
+### 対話モード
+
+```bash
+sudo nvidia-idle-clockctl config            # config --interactive と同じ
+```
+
+GPU の一覧 (index・名前・UUID・紐付いたインスタンス) を表示し、編集する GPU を選ばせ、各設定の
+現在値と出所を示したうえで 1 項目ずつ新しい値を尋ねる (Enter でそのまま、`-` でこのツールの
+上書きを削除)。変更案と検証結果、同じ変更を行う非対話コマンドを表示し、
+`Apply to nvidia-idle-clock@N.service now?` で確認するまで何も書かない。root でなければ
+プレビューまでで止まる。
+
+対話モードは stdin が端末のときだけ動く。パイプ・スクリプト・エージェントからは exit 2 で
+拒否し、プロンプトは一切出さない。
+
+### 非対話 (スクリプト・エージェント)
+
+```bash
+nvidia-idle-clockctl gpus --json
+nvidia-idle-clockctl config show --gpu 0 --json
+nvidia-idle-clockctl config set --gpu 0 --idle-seconds 60 --idle-cap 135 --dry-run --json
+sudo nvidia-idle-clockctl config set --gpu 0 --idle-seconds 60 --idle-cap 135 --apply --json
+```
+
+| オプション | 動作 |
+|---|---|
+| `--gpu SEL` | `nvidia-smi` が今報告している GPU index または UUID |
+| `--instance N` | `nvidia-idle-clock@N.service` の `N` (`--gpu` の代わり、または併用) |
+| `--idle-seconds`, `--idle-cap`, `--min-clk`, `--sample-ms`, `--util-threshold`, `--cooldown-seconds`, `--reassert-seconds`, `--skip-if-low` | `IDLE_SECONDS`, `IDLE_CAP` などの新しい値 ([設定](#設定) 参照) |
+| `--unset NAME` | このツールの上書きを消し、ユニット・drop-in・デーモン既定に戻す (`idle-cap`、`IDLE_CAP`、`all`。複数可) |
+| `--dry-run` | 検証とプレビューのみ。ファイルを書かず、ユニットも再起動しない |
+| `--apply` | 書き込みと再起動 (root のみ) |
+| `--settle S` | 再起動後に稼働し続けるべき秒数。これを満たして適用成功とみなす (既定 3) |
+| `--json` | stdout に JSON を 1 つ出す。診断メッセージは常に stderr |
+
+`set` は `--dry-run` か `--apply` のどちらか 1 つが必須で、プロンプトは出さない。これ以外の変数は
+設定できず、`NVSMI`・`STATE_DIR`・任意の名前は使い方エラーになる。`show` と `set --dry-run` は
+root 不要。root でない `--apply` は何も読み書きせずに exit 4。ツール自身が `sudo` を呼ぶことはない。
+
+### 検証
+
+2 つのフロントエンドは同じコードを通る。変更案をユニットの `Environment=` と合成し、
+`nvidia-idle-clock --print-config` に通すので、デーモン自身の規則 (整数の範囲、
+`MIN_CLK <= IDLE_CAP`、**選んだ GPU の** `clocks.max.gr` 以下の `IDLE_CAP`) がそのまま適用される
+(混在構成では、あるカードで通る上限が別のカードでは拒否され得る)。呼び出し側の環境変数は検証に
+混ざらない。不正な値なら何も変えず exit 3。
+
+### 設定の保存先と優先順位
+
+ツールは `/etc/nvidia-idle-clock/instance-<N>.env` を書き、テンプレートユニットはこれを
+`EnvironmentFile=-/etc/nvidia-idle-clock/instance-%i.env` で読む。先頭の `-` によりファイルは任意で、
+ツールで設定したことのないインスタンスは従来どおりに動く。
+
+優先順位 (下ほど強い):
+
+1. デーモンの既定値
+2. テンプレートユニットの `Environment=`
+3. drop-in (`systemctl edit`) の `Environment=`
+4. `instance-<N>.env` — systemd は `EnvironmentFile=` を、どこに書かれた `Environment=` よりも後に
+   適用するので、drop-in にも勝つ
+
+drop-in が追加した `EnvironmentFile=` はこのファイルの後に読まれて上書きする。`show` と `set` は
+これを警告する。`show` は各設定の実効値と出所 (`default`、テンプレートか drop-in なら `unit`、
+`config_file`) を表示する。
+
+ファイルは root 所有・0644 (ユニットファイル同様に読めるので `show` は sudo 不要) で、同じ
+ディレクトリの一時ファイルに書いてから rename で置き換える。読み込みは解析だけで `source` しない。
+受け付けるのは `GPU=<UUID>` と 8 つの設定の、数値を値に持つ素の `KEY=VALUE` 行だけ。systemd は
+ファイル内のすべてのキーを root プロセスに渡すため、それ以外のキー、シンボリックリンク、group /
+others が書き込めるファイルやディレクトリは使用を拒否する (exit 3)。手で編集しないこと。設定を
+まるごと消すにはファイルを削除する。
+
+### GPU の同一性
+
+- `set` は必ず `GPU=<UUID>` を書く。デーモンは起動のたびに UUID を解決するので、列挙順が
+  変わっても設定が別のカードに移らない。
+- `--gpu` は、その UUID に既に紐付いたインスタンスを選ぶ。無ければその GPU の現在の index と同じ
+  名前のインスタンス。`--instance N` で明示もできる。
+- そのインスタンスが別のカードに紐付いている (ファイル、drop-in の `GPU=`、テンプレートの
+  `GPU=%i` のいずれか) 場合は、付け替えずに `gpu_identity_mismatch` (exit 3) で拒否する。紐付け先の
+  カードが存在しない場合も同様に拒否する。
+- MIG デバイスやカンマ区切りの複数指定は拒否する (`gpu_unsupported`)。1 インスタンスが扱うのは
+  GPU 1 枚全体。
+- 全インスタンスを一度ずつ紐付けておくこと (`config set --gpu <index> ... --apply`)。index のまま
+  紐付いたインスタンスは並び替え後もその index を追う。その index が別インスタンスの担当カードに
+  なった場合、2 つ目のインスタンスは取り合わずに exit 3 (`gpu already managed`) で止まる。
+
+### 適用とロールバック
+
+`--apply` の手順:
+
+1. ユニットが未インストール (`unit_not_installed`) か、ファイルを読まない (`unit_unsupported`:
+   このツール以前にインストールされた、または drop-in が `EnvironmentFile=` をリセットした。
+   `install.sh` を再実行する) 場合は exit 1 で拒否。何も書かない
+2. `/etc/nvidia-idle-clock` でロックを取り、ファイルを読み直す。並行した編集があれば拒否
+3. ファイルをアトミックに書く
+4. **そのインスタンスだけ**を、動いていた場合に限り再起動する。停止中のインスタンスは起動せず、
+   次回起動時に反映される (`restart: not_running`)
+5. `--settle` 秒間、`active/running` のまま MainPID と再起動回数が変わらないことを確認する
+6. 満たさなければ以前のファイルを戻す (新規ならファイルを消す)、もう一度再起動して、両方の結果を
+   報告する。ロールバック成功なら exit 5、失敗なら exit 6
+
+手順 3〜6 の間は INT/TERM/HUP を無視し、途中で切れないようにする。
+
+### JSON 出力
+
+どのコマンドも `schema_version` (現在 `1`)、`command`、`ok`、`errors`、`warnings` を持つ
+オブジェクトを 1 つ出す。エラーは `{"code", "message", "key", "value"}` で、`key` は snake_case の
+設定名か `null`。
+
+| フィールド | `show` | `set` |
+|---|---|---|
+| `gpu` | `{index, uuid, name, max_graphics_clock_mhz}` | 同じ |
+| `unit` | `{name, instance, systemd, load_state, active_state, sub_state, unit_file_state, reads_config_file, binding: {gpu, source}}` | 同じ |
+| `config_file` | `{path, exists}` | 同じ (コマンド実行後の状態) |
+| `settings` / `current`, `proposed` | 設定ごとに `{env, value, raw, source}` | 変更前と変更後 |
+| `changes` | — | `[{key, env, from, to, from_source, to_source}]` (GPU の紐付けは `gpu` キー) |
+| `validation` | 現在の設定の `{ok, errors}` | 変更案の `{ok, errors}` |
+| `apply` | — | dry run では `null`、それ以外は `{config_written, restart, unit_state, error}`。`restart` は `restarted`・`not_running`・`unchanged`・`failed` |
+| `rollback` | — | `null` または `{ok, config_restored, restart, unit_state, error}` |
+
+```bash
+$ nvidia-idle-clockctl config set --gpu 0 --idle-seconds 60 --dry-run --json | jq -c '{ok, changes, apply}'
+{"ok":true,"changes":[{"key":"gpu","env":"GPU","from":"0","to":"GPU-00000000-...","from_source":"unit","to_source":"config_file"},{"key":"idle_seconds","env":"IDLE_SECONDS","from":30,"to":60,"from_source":"unit","to_source":"config_file"}],"apply":null}
+```
+
+エラーコード: `usage`, `invalid_value`, `gpu_not_found`, `gpu_unsupported`, `gpu_identity_mismatch`,
+`binding_conflict`, `config_file_invalid`, `config_file_insecure`, `permission_denied`,
+`nvidia_smi_missing`, `nvidia_smi_failed`, `daemon_missing`, `daemon_outdated`, `daemon_failed`,
+`systemd_unavailable`, `unit_not_installed`, `unit_unsupported`, `io_error`, `busy`,
+`apply_failed`, `rollback_failed`。
+
+| code | 意味 |
+|---|---|
+| `0` | 成功 (有効な dry run、変更なしの apply を含む) |
+| `1` | 実行時エラー: `nvidia-smi`、systemd、デーモン本体、ユニット、ファイルシステム |
+| `2` | 使い方エラー、または端末なしでの対話モード |
+| `3` | 設定値・GPU 指定の不正、または使えない設定ファイル — 何も変えていない |
+| `4` | root でない `--apply` — 何も変えていない |
+| `5` | 適用に失敗し、以前の設定に戻してインスタンスを再起動した |
+| `6` | 適用に失敗し、ロールバックも失敗した — `journalctl -u nvidia-idle-clock@N` を確認する |
+
+偽の `nvidia-smi` と偽の `systemctl` で検証済み (`bash tests/ctl/run.sh`)。再起動とロールバックの
+経路は、実際の systemd と GPU ではまだ試していない。
+
 ## アンインストール
 
 ```bash
@@ -315,7 +478,9 @@ sudo ./uninstall.sh
 
 ```bash
 sudo systemctl disable --now 'nvidia-idle-clock@*'
-sudo rm -f /etc/systemd/system/nvidia-idle-clock@.service /usr/local/sbin/nvidia-idle-clock
+sudo rm -f /etc/systemd/system/nvidia-idle-clock@.service /usr/local/sbin/nvidia-idle-clock \
+  /usr/local/sbin/nvidia-idle-clockctl
+sudo rm -rf /etc/nvidia-idle-clock
 sudo systemctl daemon-reload
 for g in $(nvidia-smi --query-gpu=index --format=csv,noheader); do sudo nvidia-smi -i "$g" -rgc; done
 ```
@@ -441,7 +606,10 @@ level=error msg="gpu already managed" gpu=1 hint="another instance holds /run/nv
 
 ## 設定
 
-インスタンスごとに `Environment=` で指定する。`%i` (インスタンス名) が既定の GPU。
+インスタンスごとに [nvidia-idle-clockctl](#設定ツール-nvidia-idle-clockctl) か drop-in の
+`Environment=` で指定する。`%i` (インスタンス名) が既定の GPU。両方で同じ変数を設定した場合は
+ツールの `/etc/nvidia-idle-clock/instance-<N>.env` が勝つ
+([設定の保存先と優先順位](#設定の保存先と優先順位) 参照)。
 
 | 変数 | 既定 | 説明 |
 |---|---|---|

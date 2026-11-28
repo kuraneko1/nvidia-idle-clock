@@ -944,6 +944,35 @@ case_cli_dry_run_invalid() {
   assert_no_gpu_calls "--dry-run with an invalid config never runs nvidia-smi"
 }
 
+# --- #59: --print-config is the validation backend of nvidia-idle-clockctl ----
+case_cli_print_config() {
+  local lines
+  new_case cli-print-config
+  run_cli FAKE_GPUS="0 1" FAKE_MAX_CLKS="1380 2100" GPU=GPU-01234567-89ab-cdef-0123-456789abcd01 \
+    IDLE_CAP=1500 IDLE_SECONDS=60 -- --print-config
+  assert_rc "--print-config exits 0" 0 "$RUN_RC"
+  assert_has "--print-config resolves a UUID to its index" "$OUT" 'GPU=1'
+  assert_has "--print-config reports the UUID" "$OUT" 'GPU_UUID=GPU-01234567-89ab-cdef-0123-456789abcd01'
+  assert_has "--print-config reports that GPU's max clock" "$OUT" 'MAX_CLK=2100'
+  assert_has "--print-config reports a set value" "$OUT" 'IDLE_CAP=1500'
+  assert_has "--print-config reports REASSERT_SECONDS" "$OUT" 'REASSERT_SECONDS=30'
+  assert_has "--print-config reports COOLDOWN_SECONDS" "$OUT" 'COOLDOWN_SECONDS=60'
+  lines=$(grep -cvE '^[A-Z_]+=' "$OUT")
+  assert_eq "--print-config prints only KEY=VALUE on stdout" 0 "$lines"
+  assert_count "--print-config never locks clocks" "$ARGV" ' -lgc ' 0
+  assert_count "--print-config never unlocks clocks" "$ARGV" ' -rgc' 0
+  assert_file_gone "--print-config does not create the state directory" "$DSTATE/gpu1.locked"
+}
+
+case_cli_print_config_invalid() {
+  new_case cli-print-config-invalid
+  run_cli IDLE_CAP=9999 -- --print-config
+  assert_rc "--print-config with an invalid config exits 2" 2 "$RUN_RC"
+  assert_eq "--print-config prints nothing on stdout for an invalid config" "" "$(cat "$OUT")"
+  assert_has "--print-config logs the reason on stderr" "$ERR" \
+    'level=error msg="invalid config" var=IDLE_CAP value="9999" reason="exceeds clocks.max.gr (1380) of gpu 0"'
+}
+
 case_cli_unknown_argument() {
   new_case cli-unknown
   run_cli -- --definitely-not-an-option
@@ -1345,6 +1374,8 @@ case_cli_help
 case_cli_version
 case_cli_dry_run
 case_cli_dry_run_invalid
+case_cli_print_config
+case_cli_print_config_invalid
 case_cli_unknown_argument
 case_cli_positional_argument
 case_cli_no_args_starts

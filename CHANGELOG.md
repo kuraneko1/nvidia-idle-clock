@@ -6,6 +6,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`nvidia-idle-clockctl`** (#59), a configuration tool next to the daemon:
+  - `sudo nvidia-idle-clockctl config` is an interactive editor (plain bash `read`, no TUI
+    dependency) that lists the GPUs, shows each setting's value and source, previews the change,
+    prints the equivalent non-interactive command and asks before applying. It refuses to start
+    without a terminal on stdin.
+  - `gpus`, `config show` and `config set --dry-run|--apply` never prompt, take named flags and
+    print one JSON document with `--json` (diagnostics on stderr, exit codes 0-6).
+  - Both front ends validate through the daemon itself (`nvidia-idle-clock --print-config`), so the
+    range rules and the per-GPU `clocks.max.gr` check exist once. Only the eight tunables can be
+    set.
+  - Settings go to `/etc/nvidia-idle-clock/instance-<N>.env`: written atomically, root-owned,
+    parsed rather than sourced, and refused when they contain anything else or are writable by
+    others. The file binds the instance to the GPU UUID, and an instance bound to another card is
+    refused instead of redirected.
+  - `--apply` (root only) restarts only the selected instance, and only if it was running; when it
+    does not stay up, the previous file is restored and the instance restarted again, and both
+    outcomes are reported (exit 5 / 6).
+- **daemon:** `--print-config` validates like `--dry-run` and prints the resolved settings as
+  `KEY=VALUE` lines (log on stderr).
+- **systemd:** the template reads `EnvironmentFile=-/etc/nvidia-idle-clock/instance-%i.env`. The file
+  is optional, so existing installations behave as before; when present it overrides
+  `Environment=` in the unit and in drop-ins.
+- **installer:** installs and verifies `/usr/local/sbin/nvidia-idle-clockctl`; a change of the tool
+  alone does not restart running instances. `uninstall.sh` removes the tool and
+  `/etc/nvidia-idle-clock`.
+
 ## [0.2.4] - 2026-10-22
 
 Documentation release: the README now states its limits and its footguns up front. No code change.

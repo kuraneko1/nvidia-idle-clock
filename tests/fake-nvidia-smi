@@ -10,7 +10,14 @@
 #   FAKE_STATE=dir            required; holds per-GPU clock state and counters
 #   FAKE_ARGV_LOG=file        default: $FAKE_STATE/argv.log
 #   FAKE_GPUS="0"             GPU indices reported by --query-gpu=index,uuid
+#   FAKE_UUIDS=""             UUIDs of FAKE_GPUS, by position (space separated);
+#                             empty = a fixed UUID derived from the index. Swap
+#                             two entries to simulate a changed GPU order.
+#   FAKE_NAMES=""             product names of FAKE_GPUS, by position, separated
+#                             by ";"; empty = "Tesla V100-PCIE-32GB"
 #   FAKE_MAX_CLK=1380         clocks.max.gr
+#   FAKE_MAX_CLKS=""          clocks.max.gr of FAKE_GPUS, by position (space
+#                             separated); empty = FAKE_MAX_CLK for every GPU
 #   FAKE_CLOCK_IDLE=1260      clocks.gr before a clamp and after a successful -rgc
 #   FAKE_LGC_APPLIES=1        1: a successful -lgc moves clocks.gr to the cap
 #   FAKE_LGC_RC=0             exit status of -lgc
@@ -68,7 +75,43 @@ bump() { # counter name -> new value on stdout
   printf '%s' "$n"
 }
 
-uuid_of() { printf 'GPU-01234567-89ab-cdef-0123-456789abcd%02x' "$1"; }
+# Position of an index in FAKE_GPUS (per-GPU attributes are listed by position).
+pos_of() { # idx -> position, empty when unknown
+  local -a all=()
+  local i
+  IFS=' ,' read -r -a all <<< "${FAKE_GPUS:-0}"
+  for i in "${!all[@]}"; do
+    if [ "${all[$i]}" = "$1" ]; then printf '%s' "$i"; return 0; fi
+  done
+}
+
+nth() { # list separator position -> element
+  local -a items=()
+  IFS="$2" read -r -a items <<< "$1"
+  printf '%s' "${items[$3]:-}"
+}
+
+uuid_of() {
+  local p u=""
+  p=$(pos_of "$1")
+  if [ -n "${FAKE_UUIDS:-}" ] && [ -n "$p" ]; then u=$(nth "$FAKE_UUIDS" ' ' "$p"); fi
+  if [ -n "$u" ]; then printf '%s' "$u"; return 0; fi
+  printf 'GPU-01234567-89ab-cdef-0123-456789abcd%02x' "$1"
+}
+
+name_of() {
+  local p n=""
+  p=$(pos_of "$1")
+  if [ -n "${FAKE_NAMES:-}" ] && [ -n "$p" ]; then n=$(nth "$FAKE_NAMES" ';' "$p"); fi
+  printf '%s' "${n:-Tesla V100-PCIE-32GB}"
+}
+
+max_clk_of() {
+  local p m=""
+  p=$(pos_of "$1")
+  if [ -n "${FAKE_MAX_CLKS:-}" ] && [ -n "$p" ]; then m=$(nth "$FAKE_MAX_CLKS" ' ' "$p"); fi
+  printf '%s' "${m:-$MAX_CLK}"
+}
 
 stream() { # idx arg (comma separated), honouring -i like the real tool
   local -a gpus=() utils=() req=()
@@ -204,8 +247,15 @@ case "$query" in
     done
     exit 0
     ;;
+  --query-gpu=index,uuid,name)
+    IFS=' ,' read -r -a qgpus <<< "${FAKE_GPUS:-0}"
+    for g in "${qgpus[@]}"; do
+      printf '%s, %s, %s\n' "$g" "$(uuid_of "$g")" "$(name_of "$g")"
+    done
+    exit 0
+    ;;
   --query-gpu=clocks.max.gr)
-    printf '%s\n' "${MAX_CLK}"
+    printf '%s\n' "$(max_clk_of "$idx")"
     exit 0
     ;;
   --query-gpu=clocks.gr)

@@ -19,6 +19,13 @@ The long reference moved out of the README. For the quick install alone, see [RE
   - [Manual install](#manual-install)
 - [Daemon command line](#daemon-command-line)
 - [Per-GPU assignment](#per-gpu-assignment)
+- [Configuration tool (nvidia-idle-clockctl)](#configuration-tool-nvidia-idle-clockctl)
+  - [Interactive](#interactive)
+  - [Non-interactive (scripts, agents)](#non-interactive-scripts-agents)
+  - [Where the settings live](#where-the-settings-live)
+  - [GPU identity](#gpu-identity)
+  - [Apply and rollback](#apply-and-rollback)
+  - [JSON output](#json-output)
 - [Uninstall](#uninstall)
 - [Measurements](#measurements)
   - [Idle power](#idle-power)
@@ -233,6 +240,7 @@ backup (`<path>.bak.<YYYYMMDDTHHMMSS>`).
 
 ```
 usage: nvidia-idle-clock [-h|--help] [-V|--version] [-n|--dry-run] [-u|--unlock]
+                         [--print-config]
 ```
 
 | Option | Effect |
@@ -241,6 +249,7 @@ usage: nvidia-idle-clock [-h|--help] [-V|--version] [-n|--dry-run] [-u|--unlock]
 | `-V`, `--version` | print `nvidia-idle-clock 0.2.4` and exit |
 | `-n`, `--dry-run` | validate the configuration, print the resolved plan and exit; never calls `-lgc` / `-rgc` |
 | `-u`, `--unlock` | release only the GPUs that carry a state marker and exit (see below) |
+| `--print-config` | validate exactly like `--dry-run`, then print the resolved settings as `KEY=VALUE` lines on stdout (log on stderr) and exit; the validation backend of [nvidia-idle-clockctl](#configuration-tool-nvidia-idle-clockctl) |
 | none | run the daemon in the foreground (systemd `Type=simple`) |
 
 `--help` / `--version` are handled before configuration validation; `--dry-run` runs after
@@ -267,7 +276,7 @@ Exit status:
 
 | Code | Meaning |
 |---|---|
-| `0` | clean stop (SIGTERM / SIGINT), or `--help` / `--version` / `--dry-run` / `--unlock` succeeded |
+| `0` | clean stop (SIGTERM / SIGINT), or `--help` / `--version` / `--dry-run` / `--unlock` / `--print-config` succeeded |
 | `1` | runtime failure (no usable GPU, `nvidia-smi` missing, stalled stream, unlock failed, ...) |
 | `2` | invalid configuration or unknown argument |
 | `3` | the GPU is already managed by another instance (nothing was touched) |
@@ -280,7 +289,10 @@ Configuration is validated before any GPU is touched: an invalid value logs
 ## Per-GPU assignment
 
 The instance name is the target GPU (`nvidia-smi` index).
-To assign an instance to an arbitrary GPU, or to give one GPU different settings, use a drop-in:
+The easiest way to give one GPU different settings is
+[nvidia-idle-clockctl](#configuration-tool-nvidia-idle-clockctl), which also pins the instance to
+the GPU's UUID. To assign an instance to an arbitrary GPU, or to manage settings by hand, use a
+drop-in:
 
 ```bash
 sudo systemctl edit nvidia-idle-clock@0.service
@@ -309,6 +321,160 @@ Example:
 | `nvidia-idle-clock@0.service` | 0 | default (`IDLE_CAP=135`) |
 | `nvidia-idle-clock@1.service` | 1 | drop-in with `IDLE_SECONDS=120`, etc. |
 
+## Configuration tool (nvidia-idle-clockctl)
+
+`install.sh` also installs `/usr/local/sbin/nvidia-idle-clockctl`. It edits, validates and
+applies the settings of **one instance**; `nvidia-idle-clock` itself stays the control loop. The
+same backend serves two front ends: an interactive editor for people and a non-interactive,
+JSON-speaking CLI for scripts and agents (an MCP wrapper can call the CLI later).
+
+### Interactive
+
+```bash
+sudo nvidia-idle-clockctl config            # same as: config --interactive
+```
+
+It lists the GPUs (index, name, UUID, bound instance), asks which one to edit, shows the current
+value and source of every setting, then asks for each setting in turn (Enter keeps the value, `-`
+drops this tool's override). It shows the proposed changes and the validation result, prints the
+equivalent non-interactive command, and asks `Apply to nvidia-idle-clock@N.service now?` before
+anything is written. Without root it stops after the preview.
+
+Interactive mode only starts with a terminal on stdin. From a pipe, a script or an agent it
+refuses with exit 2 and never prompts.
+
+### Non-interactive (scripts, agents)
+
+```bash
+nvidia-idle-clockctl gpus --json
+nvidia-idle-clockctl config show --gpu 0 --json
+nvidia-idle-clockctl config set --gpu 0 --idle-seconds 60 --idle-cap 135 --dry-run --json
+sudo nvidia-idle-clockctl config set --gpu 0 --idle-seconds 60 --idle-cap 135 --apply --json
+```
+
+| Option | Effect |
+|---|---|
+| `--gpu SEL` | GPU index or UUID as `nvidia-smi` reports it now |
+| `--instance N` | the `N` of `nvidia-idle-clock@N.service` (instead of, or together with, `--gpu`) |
+| `--idle-seconds`, `--idle-cap`, `--min-clk`, `--sample-ms`, `--util-threshold`, `--cooldown-seconds`, `--reassert-seconds`, `--skip-if-low` | new value of `IDLE_SECONDS`, `IDLE_CAP`, ... (see [Configuration](#configuration)) |
+| `--unset NAME` | drop this tool's override so the unit, its drop-ins or the daemon default apply again (`idle-cap`, `IDLE_CAP` or `all`; repeatable) |
+| `--dry-run` | validate and preview; never writes a file or restarts a unit |
+| `--apply` | write and restart (root only) |
+| `--settle S` | seconds the restarted instance must stay running to count as applied (default 3) |
+| `--json` | one JSON document on stdout; diagnostics always go to stderr |
+
+`set` needs exactly one of `--dry-run` / `--apply` and never prompts. No other variable can be
+set: `NVSMI`, `STATE_DIR` or an arbitrary name is a usage error. `show` and `set --dry-run` work
+without root; `--apply` without root exits 4 before anything is read or written. The tool never
+uses `sudo` itself.
+
+### Validation
+
+Both front ends run the same code: the proposal is merged with the unit's `Environment=` and run
+through `nvidia-idle-clock --print-config`, so the daemon's own rules apply — integer ranges,
+`MIN_CLK <= IDLE_CAP`, and `IDLE_CAP <= clocks.max.gr` **of the selected GPU** (a cap that fits one
+card of a mixed host can be refused on another). The caller's own environment never leaks into the
+check. An invalid value changes nothing and exits 3.
+
+### Where the settings live
+
+The tool writes `/etc/nvidia-idle-clock/instance-<N>.env`, which the template unit reads with
+`EnvironmentFile=-/etc/nvidia-idle-clock/instance-%i.env`. The leading `-` makes the file
+optional: an instance that was never configured with the tool runs exactly as before.
+
+Precedence, lowest first:
+
+1. the daemon defaults
+2. `Environment=` in the template unit
+3. `Environment=` in drop-ins (`systemctl edit`)
+4. `instance-<N>.env` — systemd applies `EnvironmentFile=` after every `Environment=` line, wherever
+   it appears, so the file also wins over drop-ins
+
+An `EnvironmentFile=` that a drop-in adds is read after this file and overrides it; `show` and
+`set` warn about it. `show` reports every setting's effective value and its source (`default`,
+`unit` for the template or a drop-in, `config_file`).
+
+The file is root-owned, mode 0644 (readable like a unit file, so `show` works without sudo), and
+written to a temporary file in the same directory that is then renamed into place. It is parsed,
+never sourced: only `GPU=<UUID>` and the eight settings, as plain `KEY=VALUE` lines with numeric
+values, are accepted. systemd passes every key in the file to a root process, so a file with any
+other key, a symlink, or a file or directory writable by group or others makes the tool refuse to
+use it (exit 3). Do not edit the file by hand; delete it to drop the whole configuration.
+
+### GPU identity
+
+- `set` always writes `GPU=<UUID>`. The daemon resolves the UUID at every start, so a changed
+  enumeration order cannot move a configuration to another card.
+- `--gpu` picks the instance already bound to that UUID; otherwise the instance named after the
+  GPU's current index. `--instance N` picks one explicitly.
+- If that instance is bound to another card — through its file, a drop-in `GPU=` or the template's
+  `GPU=%i` — the tool refuses with `gpu_identity_mismatch` (exit 3) instead of redirecting it. A
+  binding to a card that is no longer present is refused the same way.
+- A MIG device or a comma separated list is refused (`gpu_unsupported`): one instance manages one
+  whole GPU.
+- Bind every instance once (`config set --gpu <index> ... --apply`). An instance that is still
+  bound by index follows the index after a reorder; if that index now is a card another instance
+  serves, the second instance exits 3 (`gpu already managed`) instead of fighting over it.
+
+### Apply and rollback
+
+`--apply`:
+
+1. refuses when the unit is not installed (`unit_not_installed`) or does not read the file
+   (`unit_unsupported`: installed before this tool, or a drop-in reset `EnvironmentFile=`; re-run
+   `install.sh`) — exit 1, nothing written;
+2. takes a lock in `/etc/nvidia-idle-clock` and re-reads the file, refusing a concurrent edit;
+3. writes the file atomically;
+4. restarts **only that instance**, and only if it was running; a stopped instance is left stopped
+   and picks the settings up on its next start (`restart: not_running`);
+5. requires the instance to stay `active/running` with the same MainPID and restart count for
+   `--settle` seconds;
+6. otherwise restores the previous file (or removes the new one), restarts again, and reports both
+   outcomes: exit 5 when the rollback worked, exit 6 when it did not.
+
+INT/TERM/HUP are ignored between steps 3 and 6 so the sequence is not cut in half.
+
+### JSON output
+
+Every command prints one object with `schema_version` (currently `1`), `command`, `ok`, `errors`
+and `warnings`. Each error is `{"code", "message", "key", "value"}`; `key` is the setting name in
+snake_case or `null`.
+
+| Field | `show` | `set` |
+|---|---|---|
+| `gpu` | `{index, uuid, name, max_graphics_clock_mhz}` | same |
+| `unit` | `{name, instance, systemd, load_state, active_state, sub_state, unit_file_state, reads_config_file, binding: {gpu, source}}` | same |
+| `config_file` | `{path, exists}` | same, after the command |
+| `settings` / `current`, `proposed` | per setting `{env, value, raw, source}` | before and after the change |
+| `changes` | — | `[{key, env, from, to, from_source, to_source}]` (the GPU binding is the `gpu` key) |
+| `validation` | `{ok, errors}` of the current settings | `{ok, errors}` of the proposal |
+| `apply` | — | `null` for a dry run, else `{config_written, restart, unit_state, error}`; `restart` is `restarted`, `not_running`, `unchanged` or `failed` |
+| `rollback` | — | `null`, or `{ok, config_restored, restart, unit_state, error}` |
+
+```bash
+$ nvidia-idle-clockctl config set --gpu 0 --idle-seconds 60 --dry-run --json | jq -c '{ok, changes, apply}'
+{"ok":true,"changes":[{"key":"gpu","env":"GPU","from":"0","to":"GPU-00000000-...","from_source":"unit","to_source":"config_file"},{"key":"idle_seconds","env":"IDLE_SECONDS","from":30,"to":60,"from_source":"unit","to_source":"config_file"}],"apply":null}
+```
+
+Error codes: `usage`, `invalid_value`, `gpu_not_found`, `gpu_unsupported`, `gpu_identity_mismatch`,
+`binding_conflict`, `config_file_invalid`, `config_file_insecure`, `permission_denied`,
+`nvidia_smi_missing`, `nvidia_smi_failed`, `daemon_missing`, `daemon_outdated`, `daemon_failed`,
+`systemd_unavailable`, `unit_not_installed`, `unit_unsupported`, `io_error`, `busy`,
+`apply_failed`, `rollback_failed`.
+
+| Exit | Meaning |
+|---|---|
+| `0` | success (including a valid dry run, and an apply with nothing to change) |
+| `1` | runtime failure: `nvidia-smi`, systemd, the daemon binary, the unit or the file system |
+| `2` | usage error, or interactive mode without a terminal |
+| `3` | invalid settings or GPU selection, or an unusable configuration file — nothing changed |
+| `4` | `--apply` without root — nothing changed |
+| `5` | apply failed; the previous settings were restored and the instance restarted |
+| `6` | apply failed and the rollback failed too — check `journalctl -u nvidia-idle-clock@N` |
+
+Tested with the fake `nvidia-smi` and a fake `systemctl` (`bash tests/ctl/run.sh`); the restart and
+rollback path has not yet been exercised against a real systemd and GPU.
+
 ## Uninstall
 
 ```bash
@@ -320,7 +486,9 @@ Manual:
 
 ```bash
 sudo systemctl disable --now 'nvidia-idle-clock@*'
-sudo rm -f /etc/systemd/system/nvidia-idle-clock@.service /usr/local/sbin/nvidia-idle-clock
+sudo rm -f /etc/systemd/system/nvidia-idle-clock@.service /usr/local/sbin/nvidia-idle-clock \
+  /usr/local/sbin/nvidia-idle-clockctl
+sudo rm -rf /etc/nvidia-idle-clock
 sudo systemctl daemon-reload
 for g in $(nvidia-smi --query-gpu=index --format=csv,noheader); do sudo nvidia-smi -i "$g" -rgc; done
 ```
@@ -452,7 +620,10 @@ level=error msg="gpu already managed" gpu=1 hint="another instance holds /run/nv
 
 ## Configuration
 
-Set `Environment=` per instance. `%i` (the instance name) is the default GPU.
+Set per instance with [nvidia-idle-clockctl](#configuration-tool-nvidia-idle-clockctl) or with
+`Environment=` in a drop-in. `%i` (the instance name) is the default GPU. When both set a variable,
+the tool's `/etc/nvidia-idle-clock/instance-<N>.env` wins (see
+[Where the settings live](#where-the-settings-live)).
 
 | Variable | Default | Description |
 |---|---|---|

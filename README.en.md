@@ -83,8 +83,11 @@ sudo nvidia-smi -i 0 -rgc
 
 With no argument every detected GPU is used. Pick indices with `sudo ./install.sh 0 1` or
 `sudo ./install.sh --gpus 0,2` (GPU UUIDs are accepted too). One
-`nvidia-idle-clock@<index>.service` runs per GPU; change settings per GPU with a
-`systemctl edit` drop-in (→ [Per-GPU assignment](docs/reference.en.md#per-gpu-assignment)).
+`nvidia-idle-clock@<index>.service` runs per GPU. Change settings per GPU with
+`sudo nvidia-idle-clockctl config` (interactive) or, from scripts and agents,
+`nvidia-idle-clockctl config set --gpu 0 --idle-seconds 60 --dry-run --json` followed by `--apply`
+(→ [Configuration tool](docs/reference.en.md#configuration-tool-nvidia-idle-clockctl)); a
+`systemctl edit` drop-in still works (→ [Per-GPU assignment](docs/reference.en.md#per-gpu-assignment)).
 
 ## Requirements
 

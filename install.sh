@@ -17,8 +17,12 @@ PROG="$(basename -- "$0")"
 SELF_DIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
 DAEMON_SRC="$SELF_DIR/nvidia-idle-clock"
 UNIT_SRC="$SELF_DIR/nvidia-idle-clock@.service"
+CTL_SRC="$SELF_DIR/nvidia-idle-clockctl"
 
 DAEMON_DST="/usr/local/sbin/nvidia-idle-clock"
+# The configuration tool (#59) finds the daemon next to itself, so both live in
+# the same directory.
+CTL_DST="/usr/local/sbin/nvidia-idle-clockctl"
 UNIT_DST="/etc/systemd/system/nvidia-idle-clock@.service"
 LEGACY_UNIT="/etc/systemd/system/nvidia-idle-clock.service"
 LEGACY_UNIT_NAME="nvidia-idle-clock.service"
@@ -55,8 +59,9 @@ usage() {
   cat <<EOF
 usage: $PROG [OPTIONS] [GPU ...]
 
-Install nvidia-idle-clock: copy the daemon to $DAEMON_DST,
-install the systemd template unit and enable one instance per GPU.
+Install nvidia-idle-clock: copy the daemon to $DAEMON_DST and the
+configuration tool to $CTL_DST, install the systemd template unit
+and enable one instance per GPU.
 
 A GPU argument is an nvidia-smi index ("0 1") or a GPU UUID ("GPU-<uuid>").
 UUIDs are validated and resolved to the matching index because the daemon
@@ -104,6 +109,11 @@ print_version() {
     printf 'daemon sha256=%s\n' "$(hash_of "$DAEMON_SRC")"
   else
     printf 'daemon sha256=unavailable path=%s\n' "$DAEMON_SRC"
+  fi
+  if [ -f "$CTL_SRC" ]; then
+    printf 'ctl sha256=%s\n' "$(hash_of "$CTL_SRC")"
+  else
+    printf 'ctl sha256=unavailable path=%s\n' "$CTL_SRC"
   fi
 }
 
@@ -196,6 +206,7 @@ preflight() {
 
   [ -f "$DAEMON_SRC" ] || die "missing source file: $DAEMON_SRC"
   [ -f "$UNIT_SRC" ] || die "missing source file: $UNIT_SRC"
+  [ -f "$CTL_SRC" ] || die "missing source file: $CTL_SRC"
 
   # The unit starts the daemon with systemd's default PATH and the script
   # falls back to /usr/bin/nvidia-smi. A driver outside both would only show
@@ -404,7 +415,7 @@ check_ancestors() {
 
 check_source_tree() {
   local file
-  for file in "$DAEMON_SRC" "$UNIT_SRC"; do
+  for file in "$DAEMON_SRC" "$UNIT_SRC" "$CTL_SRC"; do
     if [ -L "$file" ] || [ ! -f "$file" ]; then
       die "source file is not a regular file: $file"
     fi
@@ -546,8 +557,11 @@ rollback() {
 }
 
 # --- install steps --------------------------------------------------------
+# The optional 4th argument says whether a change of this file changes what a
+# running instance executes (1, the default). The configuration tool passes 0:
+# a new nvidia-idle-clockctl alone is no reason to restart the daemons.
 stage_file() {
-  local src="$1" dst="$2" mode="$3" backup
+  local src="$1" dst="$2" mode="$3" affects_daemon="${4:-1}" backup
   if [ -e "$dst" ] && [ ! -f "$dst" ]; then
     die "destination exists and is not a regular file: $dst"
   fi
@@ -567,7 +581,7 @@ stage_file() {
       # Two installs within the same second must not overwrite each other.
       backup="$backup.$$"
     fi
-    PAYLOAD_CHANGED=1
+    if [ "$affects_daemon" -eq 1 ]; then PAYLOAD_CHANGED=1; fi
     if [ "$DRY_RUN" -eq 1 ]; then
       info "msg=\"would back up existing file\" dst=\"$dst\" backup=\"$backup\""
     else
@@ -576,7 +590,7 @@ stage_file() {
       info "msg=\"backed up existing file\" backup=\"$backup\""
     fi
   else
-    PAYLOAD_CHANGED=1
+    if [ "$affects_daemon" -eq 1 ]; then PAYLOAD_CHANGED=1; fi
     if [ "$DRY_RUN" -eq 1 ]; then
       info "msg=\"would create file\" dst=\"$dst\""
     else
@@ -700,6 +714,7 @@ verify_installed() {
   local src_hash dst_hash
   if [ "$DRY_RUN" -eq 1 ]; then
     info "msg=\"would verify installed daemon\" path=\"$DAEMON_DST\" sha256=\"$(hash_of "$DAEMON_SRC")\""
+    info "msg=\"would verify installed ctl\" path=\"$CTL_DST\" sha256=\"$(hash_of "$CTL_SRC")\""
     return 0
   fi
   src_hash="$(hash_of "$DAEMON_SRC")"
@@ -708,6 +723,12 @@ verify_installed() {
     die "installed daemon checksum mismatch: src=$src_hash dst=$dst_hash"
   fi
   info "msg=\"verified installed daemon\" path=\"$DAEMON_DST\" sha256=\"$dst_hash\""
+  src_hash="$(hash_of "$CTL_SRC")"
+  dst_hash="$(hash_of "$CTL_DST")"
+  if [ "$src_hash" != "$dst_hash" ]; then
+    die "installed ctl checksum mismatch: src=$src_hash dst=$dst_hash"
+  fi
+  info "msg=\"verified installed ctl\" path=\"$CTL_DST\" sha256=\"$dst_hash\""
 }
 
 # Restart the instances that were already running, so "git pull && sudo
@@ -764,8 +785,8 @@ summary() {
     printf 'nvidia-idle-clock version=%s sha256=%s path=%s\n' \
       "$INSTALLER_VERSION" "$installed_hash" "$DAEMON_DST"
   fi
-  printf 'per-GPU settings (drop-in): sudo systemctl edit nvidia-idle-clock@<GPU>.service\n'
-  printf 'apply changed drop-ins:     sudo systemctl restart <unit>\n'
+  printf 'per-GPU settings:   sudo nvidia-idle-clockctl config\n'
+  printf 'scripts and agents: nvidia-idle-clockctl config show --gpu <GPU> --json\n'
 }
 
 main() {
@@ -792,6 +813,7 @@ main() {
   # it may stop/disable and which ones were already running (#46).
   capture_unit_state
   stage_file "$DAEMON_SRC" "$DAEMON_DST" 0755
+  stage_file "$CTL_SRC" "$CTL_DST" 0755 0
   stage_file "$UNIT_SRC" "$UNIT_DST" 0644
   remove_legacy_unit
   daemon_reload

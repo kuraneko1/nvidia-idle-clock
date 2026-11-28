@@ -35,13 +35,15 @@ Run all of these from the repository root; CI runs the same commands.
 
 ```bash
 # 1. Syntax
-bash -n nvidia-idle-clock install.sh uninstall.sh
+bash -n nvidia-idle-clock nvidia-idle-clockctl install.sh uninstall.sh
 
 # 2. Lint — must be clean at warning level
-shellcheck -s bash -S warning nvidia-idle-clock install.sh uninstall.sh
+shellcheck -s bash -S warning nvidia-idle-clock nvidia-idle-clockctl install.sh uninstall.sh
 
-# 3. Tests — no GPU required, uses a fake nvidia-smi
+# 3. Tests — no GPU required, uses a fake nvidia-smi (and a fake systemctl)
 bash tests/run.sh
+bash tests/ctl/run.sh
+bash tests/installer/run.sh
 
 # 4. Unit file
 cp nvidia-idle-clock@.service /tmp/nvidia-idle-clock@0.service

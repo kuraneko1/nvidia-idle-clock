@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# fake-systemctl - the part of systemctl that nvidia-idle-clockctl uses, for
+# tests/ctl/run.sh only. Nothing here talks to a real service manager.
+#
+# State lives in $FAKE_SD (required), one directory per unit:
+#   units/<unit>/load        LoadState     (default: loaded; no directory = not-found)
+#   units/<unit>/active      ActiveState   (default: inactive)
+#   units/<unit>/sub         SubState      (default: dead)
+#   units/<unit>/pid         MainPID       (default: 0)
+#   units/<unit>/nrestarts   NRestarts     (default: 0)
+#   units/<unit>/filestate   UnitFileState (default: enabled)
+#   units/<unit>/env         the Environment= value, verbatim
+#   units/<unit>/envfiles    EnvironmentFiles, one path per line
+# Restart behaviour: $FAKE_SD/restart-results holds one word per restart call,
+# consumed in order (the last one repeats):
+#   ok         the unit is active/running with a new MainPID
+#   fail       systemctl restart exits 1, the unit is failed
+#   crash      restart exits 0 but the unit is already auto-restarting
+#   crash-late restart exits 0 and the unit looks fine for two `show` calls,
+#              then it is auto-restarting with another MainPID
+# Every call is appended to $FAKE_SD/calls.log; a restart also records the
+# configuration file the unit reads at that moment ("config=<lines joined by |>").
+set -uo pipefail
+
+SD="${FAKE_SD:?FAKE_SD must be set}"
+mkdir -p "$SD"
+printf '%s\n' "$*" >> "$SD/calls.log"
+
+get() { # unit prop default
+  local f="$SD/units/$1/$2" v=""
+  if [ -f "$f" ]; then v=$(< "$f"); fi
+  printf '%s' "${v:-$3}"
+}
+put() { mkdir -p "$SD/units/$1"; printf '%s\n' "$3" > "$SD/units/$1/$2"; }
+
+next_pid() {
+  local n=1000
+  if [ -f "$SD/pid.counter" ]; then n=$(< "$SD/pid.counter"); fi
+  n=$(( n + 1 ))
+  printf '%s\n' "$n" > "$SD/pid.counter"
+  printf '%s' "$n"
+}
+
+next_result() {
+  local -a all=()
+  local n=0 r
+  if [ -f "$SD/restart-results" ]; then read -r -a all < "$SD/restart-results"; fi
+  if [ -f "$SD/restart.count" ]; then n=$(< "$SD/restart.count"); fi
+  printf '%s\n' "$(( n + 1 ))" > "$SD/restart.count"
+  if [ "${#all[@]}" -eq 0 ]; then printf ok; return; fi
+  if [ "$n" -ge "${#all[@]}" ]; then n=$(( ${#all[@]} - 1 )); fi
+  r="${all[$n]}"
+  printf '%s' "$r"
+}
+
+config_snapshot() { # unit -> content of the first EnvironmentFile, | separated
+  local f="" line out=""
+  if [ -f "$SD/units/$1/envfiles" ]; then IFS= read -r f < "$SD/units/$1/envfiles" || true; fi
+  if [ -n "$f" ] && [ -f "$f" ]; then
+    while IFS= read -r line; do
+      case "$line" in '#'* | '') continue ;; esac
+      out+="${out:+|}$line"
+    done < "$f"
+  else
+    out="<none>"
+  fi
+  printf '%s' "$out"
+}
+
+cmd="${1:-}"
+shift || true
+case "$cmd" in
+  show)
+    props=()
+    unit=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -p) props+=("$2"); shift 2 ;;
+        --property=*) props+=("${1#--property=}"); shift ;;
+        -*) shift ;;
+        *) unit="$1"; shift ;;
+      esac
+    done
+    if [ -n "${FAKE_SD_SHOW_FAIL:-}" ]; then
+      echo "System has not been booted with systemd as init system (PID 1). Can't operate." >&2
+      exit 1
+    fi
+    if [ "$(get "$unit" flip_after 0)" -gt 0 ]; then
+      left=$(( $(get "$unit" flip_after 0) - 1 ))
+      put "$unit" flip_after "$left"
+      if [ "$left" -eq 0 ]; then
+        put "$unit" active activating
+        put "$unit" sub auto-restart
+        put "$unit" pid 0
+        put "$unit" nrestarts "$(( $(get "$unit" nrestarts 0) + 1 ))"
+      fi
+    fi
+    loaded=loaded
+    [ -d "$SD/units/$unit" ] || loaded=not-found
+    for p in "${props[@]}"; do
+      case "$p" in
+        LoadState) printf 'LoadState=%s\n' "$(get "$unit" load "$loaded")" ;;
+        ActiveState) printf 'ActiveState=%s\n' "$(get "$unit" active inactive)" ;;
+        SubState) printf 'SubState=%s\n' "$(get "$unit" sub dead)" ;;
+        MainPID) printf 'MainPID=%s\n' "$(get "$unit" pid 0)" ;;
+        NRestarts) printf 'NRestarts=%s\n' "$(get "$unit" nrestarts 0)" ;;
+        UnitFileState)
+          if [ "$loaded" = loaded ]; then printf 'UnitFileState=%s\n' "$(get "$unit" filestate enabled)"
+          else printf 'UnitFileState=\n'; fi ;;
+        Environment) printf 'Environment=%s\n' "$(get "$unit" env '')" ;;
+        EnvironmentFiles)
+          if [ -f "$SD/units/$unit/envfiles" ]; then
+            while IFS= read -r f; do
+              [ -n "$f" ] && printf 'EnvironmentFiles=%s (ignore_errors=yes)\n' "$f"
+            done < "$SD/units/$unit/envfiles"
+          fi ;;
+        *) printf '%s=\n' "$p" ;;
+      esac
+    done
+    exit 0
+    ;;
+  restart)
+    unit="${1:-}"
+    result=$(next_result)
+    printf 'restart %s result=%s config=%s\n' "$unit" "$result" "$(config_snapshot "$unit")" >> "$SD/restarts.log"
+    case "$result" in
+      ok)
+        put "$unit" active active
+        put "$unit" sub running
+        put "$unit" pid "$(next_pid)"
+        exit 0 ;;
+      fail)
+        put "$unit" active failed
+        put "$unit" sub failed
+        put "$unit" pid 0
+        printf 'Job for %s failed because the control process exited with error code.\n' "$unit" >&2
+        exit 1 ;;
+      crash)
+        put "$unit" active activating
+        put "$unit" sub auto-restart
+        put "$unit" pid 0
+        put "$unit" nrestarts "$(( $(get "$unit" nrestarts 0) + 1 ))"
+        exit 0 ;;
+      crash-late)
+        put "$unit" active active
+        put "$unit" sub running
+        put "$unit" pid "$(next_pid)"
+        put "$unit" flip_after 2
+        exit 0 ;;
+    esac
+    exit 0
+    ;;
+  is-system-running)
+    echo running
+    exit 0
+    ;;
+esac
+# Anything else (start, stop, enable, ...) is not something the tool may do.
+printf 'fake-systemctl: unexpected command: %s %s\n' "$cmd" "$*" >&2
+exit 99

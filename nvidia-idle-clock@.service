@@ -37,7 +37,9 @@ Type=simple
 # The instance name is used directly as the target GPU (nvidia-smi index):
 #   nvidia-idle-clock@0.service  -> GPU 0
 #   nvidia-idle-clock@1.service  -> GPU 1
-# Assign a different GPU, or override settings for one GPU, with a drop-in:
+# Override settings for one GPU with `sudo nvidia-idle-clockctl config` (see
+# EnvironmentFile= below), or assign a different GPU / override settings with a
+# drop-in:
 #   sudo systemctl edit nvidia-idle-clock@0.service
 #     [Service]
 #     Environment=GPU=2            # serve another GPU
@@ -46,6 +48,19 @@ Type=simple
 Environment=GPU=%i
 Environment=IDLE_CAP=135
 Environment=IDLE_SECONDS=30
+
+# Settings written by nvidia-idle-clockctl (#59). The leading "-" makes the
+# file optional, so an instance that was never configured with the tool runs
+# exactly as before. Precedence, lowest first: daemon defaults, the
+# Environment= lines above, Environment= in drop-ins, this file. systemd
+# applies EnvironmentFile= after every Environment= line wherever it appears,
+# so the file wins over drop-ins too; an EnvironmentFile= a drop-in adds is
+# read after this one. The tool writes GPU=<UUID> here, which is what keeps
+# an instance on the same card when the enumeration order changes. Do not
+# edit the file by hand: `nvidia-idle-clockctl config set` validates and
+# writes it atomically, and refuses a file that sets anything but its own
+# keys.
+EnvironmentFile=-/etc/nvidia-idle-clock/instance-%i.env
 
 # Reject a non-numeric instance name before the daemon starts (#30). The
 # instance is used verbatim as the GPU index, so anything else can only fail
