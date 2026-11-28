@@ -895,6 +895,8 @@ else
     "Environment=GPU=GPU-00000000-1111-2222-3333-444444444444" "the pin follows the current card"
   assert_equal "$(glob_count "$SB/etc_systemd/nvidia-idle-clock@0.service.d" '00-gpu-uuid.conf.bak.*')" "1" \
     "the old pin is kept as a backup"
+  assert_equal "$(glob_count "$SB/etc_systemd/nvidia-idle-clock@0.service.d" '.00-gpu-uuid.conf.*')" "0" \
+    "no temporary pin file is left behind"
 
   # #46: GPU 0 already ran before the install (enabled and active). A failed
   # enable of GPU 1 must not stop or disable that healthy instance.

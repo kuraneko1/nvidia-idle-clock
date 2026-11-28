@@ -51,9 +51,12 @@ declare -a CREATED_DIRS=()
 declare -A GPU_UUID_OF=()
 declare -A GPU_NAME_OF=()
 declare -A GPU_DISPLAY_OF=()
-# Content for stage_file when its source is "-" (generated files need no temp
-# file, so a read-only /tmp cannot break the install).
+# Content for stage_file when its source is "-". It is written to a temporary
+# file next to the destination (STAGE_TMP while it exists) and renamed into
+# place, so a read-only /tmp cannot break the install and readers never see a
+# partial file.
 STAGE_CONTENT=""
+STAGE_TMP=""
 
 # --- output ---------------------------------------------------------------
 # Stable key=value records, so logs stay greppable (see issue #31).
@@ -553,6 +556,7 @@ rollback() {
     rm -f -- "$dst"
     warn "msg=\"removed newly created file\" path=\"$dst\""
   done
+  if [ -n "$STAGE_TMP" ]; then rm -f -- "$STAGE_TMP"; fi
   for dst in ${CREATED_DIRS[@]+"${CREATED_DIRS[@]}"}; do
     if rmdir -- "$dst" 2>/dev/null; then
       warn "msg=\"removed newly created directory\" path=\"$dst\""
@@ -668,7 +672,14 @@ stage_file() {
   if [ "$DRY_RUN" -eq 1 ]; then
     info "msg=\"would install\" src=\"$src\" dst=\"$dst\" mode=\"$mode\" owner=\"root:root\""
   elif [ "$src" = "-" ]; then
-    printf '%s' "$STAGE_CONTENT" | install -m "$mode" --owner=root --group=root -- /dev/stdin "$dst"
+    # Not `install /dev/stdin`: on the CI runner that failed with "No such
+    # file or directory" when it replaced an existing file.
+    STAGE_TMP="$(mktemp "$(dirname -- "$dst")/.$(basename -- "$dst").XXXXXX")"
+    printf '%s' "$STAGE_CONTENT" >"$STAGE_TMP"
+    chown root:root -- "$STAGE_TMP"
+    chmod "$mode" -- "$STAGE_TMP"
+    mv -f -- "$STAGE_TMP" "$dst"
+    STAGE_TMP=""
     info "msg=\"installed\" src=\"generated\" dst=\"$dst\" mode=\"$mode\" owner=\"root:root\""
   else
     install -m "$mode" --owner=root --group=root -- "$src" "$dst"
