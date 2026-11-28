@@ -8,6 +8,11 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-28
+
+Feature release: `nvidia-idle-clockctl`, UUID-pinned instances, scoped uninstall,
+and the z170 sibling-lost guard.
+
 ### Added
 
 - **`nvidia-idle-clockctl`** (#59), a configuration tool next to the daemon:
@@ -341,5 +346,9 @@ First tagged release. Entries are grouped by area: **daemon**
   ships (`.github/`, `tests/`, `docs/`, `SECURITY.md`, `CONTRIBUTING.md`,
   `CHANGELOG.md`, `.editorconfig`) and documents how to add a new file (#26).
 
+[0.3.0]: https://github.com/kuraneko1/nvidia-idle-clock/releases/tag/v0.3.0
+[0.2.4]: https://github.com/kuraneko1/nvidia-idle-clock/releases/tag/v0.2.4
+[0.2.3]: https://github.com/kuraneko1/nvidia-idle-clock/releases/tag/v0.2.3
+[0.2.2]: https://github.com/kuraneko1/nvidia-idle-clock/releases/tag/v0.2.2
 [0.2.1]: https://github.com/kuraneko1/nvidia-idle-clock/releases/tag/v0.2.1
 [0.2.0]: https://github.com/kuraneko1/nvidia-idle-clock/releases/tag/v0.2.0

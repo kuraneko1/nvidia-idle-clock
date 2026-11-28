@@ -7,12 +7,13 @@ else depends on). Please report problems privately rather than in the tracker.
 
 ## Supported versions
 
-Only the latest 0.2.x release line is supported. Earlier commits are kept for
+Only the latest 0.3.x release line is supported. Earlier commits are kept for
 reference and do not receive fixes.
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.2.x   | :white_check_mark: |
+| 0.3.x   | :white_check_mark: |
+| 0.2.x   | :x:                |
 | < 0.2   | :x:                |
 
 There is no long-term-support branch. If you are running a commit instead of a

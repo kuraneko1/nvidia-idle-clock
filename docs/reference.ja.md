@@ -265,7 +265,7 @@ usage: nvidia-idle-clock [-h|--help] [-V|--version] [-n|--dry-run] [-u|--unlock]
 | オプション | 動作 |
 |---|---|
 | `-h`, `--help` | 使い方を表示して終了 |
-| `-V`, `--version` | `nvidia-idle-clock 0.2.4` を表示して終了 |
+| `-V`, `--version` | `nvidia-idle-clock 0.3.0` を表示して終了 |
 | `-n`, `--dry-run` | 設定を検証し、解決後のプランを表示して終了。`-lgc` / `-rgc` は呼ばない |
 | `-u`, `--unlock` | マーカーのある GPU だけを `-rgc` で解除して終了 (下記) |
 | `--print-config` | `--dry-run` と同じ検証の後、解決後の設定を `KEY=VALUE` 行で stdout に出して終了 (ログは stderr)。[nvidia-idle-clockctl](#設定ツール-nvidia-idle-clockctl) の検証バックエンド |

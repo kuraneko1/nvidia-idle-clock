@@ -185,7 +185,7 @@ assert_has "$OUT" "--json" "--help documents --json"
 assert_has "$OUT" "exit status" "--help documents the exit codes"
 run_ctl --version
 assert_rc 0 "--version exits 0"
-assert_has "$OUT" "nvidia-idle-clockctl 0.2.4" "--version prints the version"
+assert_has "$OUT" "nvidia-idle-clockctl 0.3.0" "--version prints the version"
 run_ctl
 assert_rc 2 "no command exits 2"
 run_ctl frobnicate
