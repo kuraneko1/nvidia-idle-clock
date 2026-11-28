@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **daemon:** numeric knobs with leading zeros are now used as the decimal number that was
+  written. Validation accepted them, but bash arithmetic read them as octal: `IDLE_SECONDS=09`
+  passed `--dry-run` and then exited 1 on the first sample right after `msg="started"`, with no
+  diagnostic (a restart loop under `Restart=on-failure`), and `IDLE_SECONDS=010` clamped after
+  8 s instead of 10 s. `SAMPLE_MS`, `REASSERT_SECONDS`, `COOLDOWN_SECONDS`, `MIN_CLK`, `IDLE_CAP`,
+  `UTIL_THRESHOLD` and `SKIP_IF_LOW` (where `01` silently disabled the skip) are normalized the
+  same way, and `--dry-run` and the start line show the normalized value. Existing drop-ins such
+  as `IDLE_SECONDS=030` keep working and now mean 30 s.
+
 ## [0.2.4] - 2026-10-22
 
 Documentation release: the README now states its limits and its footguns up front. No code change.
