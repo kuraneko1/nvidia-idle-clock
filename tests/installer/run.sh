@@ -24,6 +24,8 @@ trap 'rm -rf -- "$WORK"' EXIT
 SHIM_DIR="$WORK/shim"
 SHIM_BWRAP="$WORK/shim-bwrap"
 SHIM_LOG="$WORK/shim.log"
+# The real install(1), for a sandbox shim that wraps it.
+REAL_INSTALL="$(command -v install)"
 
 PASS=0
 FAIL=0
@@ -529,6 +531,7 @@ run_install --dry-run 0
 unset FAKE_SYSTEM_STATE
 assert_rc 1 "systemd offline is refused"
 assert_contains "$ERR" "systemd is not running" "offline systemd is explained"
+assert_not_contains "$ERR" "rolling back" "a preflight failure does not roll back"
 
 reset_shim_log
 export FAKE_SYSTEM_STATE=unknown
@@ -568,6 +571,7 @@ if [ "$(id -u)" -ne 0 ]; then
   assert_rc 1 "non-root install is refused"
   assert_contains "$ERR" "root privileges" "non-root install is explained"
   assert_not_contains "$(shim_log)" "install " "non-root install writes nothing"
+  assert_not_contains "$ERR" "rolling back" "a refused non-root install does not roll back"
 else
   skip "non-root install is refused" "tests run as root"
 fi
@@ -737,6 +741,9 @@ if [ "$BWRAP_OK" -ne 1 ]; then
     "rollback undoes only the new enable" \
     "rollback restores a legacy unit left enabled and active" \
     "rollback does not claim a restore it could not verify" \
+    "a die() after the first write rolls back" \
+    "a dry-run failure does not roll back" \
+    "a checksum mismatch rolls back" \
     "install clears a stale keep-clocks marker" \
     "uninstall removes files and releases clocks" \
     "uninstall --dry-run plans the removal" \
@@ -803,6 +810,7 @@ else
   LOG="$(bwrap_log)"
   assert_nonzero_rc "failed enable makes the install fail"
   assert_contains "$ERR" "rolling back" "rollback is announced"
+  assert_count "$ERR" "rolling back" 1 "the EXIT trap does not repeat a rollback that ERR ran"
   assert_contains "$LOG" "systemctl disable --now nvidia-idle-clock@0.service" "rollback disables the first unit"
   assert_contains "$ERR" "rollback finished" "rollback reports completion"
   assert_not_contains "$OUT" "install complete" "a failed install does not report success"
@@ -936,6 +944,82 @@ export FAKE_START_FAIL_UNIT='nvidia-idle-clock.service'"
     "rollback restores the previous daemon"
   assert_equal "$(glob_count "$SB/usr_local_sbin" 'nvidia-idle-clock.bak.*')" "0" \
     "rollback removes the backup it restored from"
+
+  # #13: die() leaves through "exit", which does not fire the ERR trap. The
+  # unit destination is only checked after the daemon was replaced, so this
+  # failure must still put the previous daemon back.
+  new_sandbox rollback-unit-dir
+  printf '#!/bin/sh\n# old version\nexit 0\n' >"$SB/usr_local_sbin/nvidia-idle-clock"
+  chmod 0755 "$SB/usr_local_sbin/nvidia-idle-clock"
+  mkdir -p "$SB/etc_systemd/nvidia-idle-clock@.service"
+  write_inner_install "$SB/out/inner.sh" "0"
+  run_in_sandbox "$SB" "$SB/out/inner.sh"
+  LOG="$(bwrap_log)"
+  assert_rc 1 "a unit destination that is a directory exits 1"
+  assert_contains "$ERR" "destination exists and is not a regular file" \
+    "the unit destination problem is named"
+  assert_count "$ERR" "rolling back" 1 "a die() after the first write rolls back once"
+  assert_contains "$ERR" "rollback finished" "the rollback after a die() reports completion"
+  assert_equal "$(first_line "$SB/usr_local_sbin/nvidia-idle-clock")" "#!/bin/sh" \
+    "a die() after the daemon was replaced restores the previous daemon"
+  assert_equal "$(glob_count "$SB/usr_local_sbin" 'nvidia-idle-clock.bak.*')" "0" \
+    "a die() after the daemon was replaced removes the backup"
+  if [ -d "$SB/etc_systemd/nvidia-idle-clock@.service" ]; then
+    ok "the directory at the unit destination is left alone"
+  else
+    bad "the directory at the unit destination is left alone"
+  fi
+  assert_not_contains "$LOG" "systemctl enable" "a die() before the enable step enables nothing"
+
+  # --dry-run writes nothing, so the same failure has nothing to undo there.
+  new_sandbox dry-run-unit-dir
+  printf '#!/bin/sh\n# old version\nexit 0\n' >"$SB/usr_local_sbin/nvidia-idle-clock"
+  chmod 0755 "$SB/usr_local_sbin/nvidia-idle-clock"
+  mkdir -p "$SB/etc_systemd/nvidia-idle-clock@.service"
+  write_inner_install "$SB/out/inner.sh" "--dry-run 0"
+  run_in_sandbox "$SB" "$SB/out/inner.sh"
+  assert_rc 1 "dry-run with a unit destination that is a directory exits 1"
+  assert_contains "$ERR" "destination exists and is not a regular file" \
+    "dry-run names the unit destination problem"
+  assert_not_contains "$ERR" "rolling back" "a dry-run failure does not roll back"
+  assert_equal "$(first_line "$SB/usr_local_sbin/nvidia-idle-clock")" "#!/bin/sh" \
+    "a dry-run failure leaves the existing daemon alone"
+
+  # #13: the checksum is verified after both files are installed and systemd
+  # was reloaded. The install shim writes other bytes than the source, and
+  # the die() that reports it must still roll everything back.
+  new_sandbox rollback-checksum
+  printf '#!/bin/sh\n# old version\nexit 0\n' >"$SB/usr_local_sbin/nvidia-idle-clock"
+  chmod 0755 "$SB/usr_local_sbin/nvidia-idle-clock"
+  mkdir -p "$SB/shim-install"
+  cat >"$SB/shim-install/install" <<SHIM
+#!/bin/sh
+'$REAL_INSTALL' "\$@" || exit
+for last in "\$@"; do :; done
+if [ "\$last" = /usr/local/sbin/nvidia-idle-clock ]; then
+  printf '# changed after install\n' >>"\$last"
+fi
+SHIM
+  chmod 0755 "$SB/shim-install/install"
+  write_inner_install "$SB/out/inner.sh" "0" \
+    "export PATH='$SB/shim-install:'\"\$PATH\""
+  run_in_sandbox "$SB" "$SB/out/inner.sh"
+  LOG="$(bwrap_log)"
+  assert_rc 1 "a checksum mismatch exits 1"
+  assert_contains "$ERR" "installed daemon checksum mismatch" "the checksum mismatch is reported"
+  assert_count "$ERR" "rolling back" 1 "a checksum mismatch rolls back once"
+  assert_contains "$ERR" "rollback finished" "the rollback after a checksum mismatch reports completion"
+  assert_equal "$(first_line "$SB/usr_local_sbin/nvidia-idle-clock")" "#!/bin/sh" \
+    "a checksum mismatch restores the previous daemon"
+  assert_equal "$(glob_count "$SB/usr_local_sbin" 'nvidia-idle-clock.bak.*')" "0" \
+    "a checksum mismatch removes the backup"
+  if [ -e "$SB/etc_systemd/nvidia-idle-clock@.service" ]; then
+    bad "a checksum mismatch removes the newly created unit"
+  else
+    ok "a checksum mismatch removes the newly created unit"
+  fi
+  assert_count "$LOG" "systemctl daemon-reload" 2 "systemd is reloaded again by the rollback"
+  assert_not_contains "$LOG" "systemctl enable" "a checksum mismatch enables nothing"
 
   # #22: a failed restart must be reported without undoing the installation.
   new_sandbox restart-fail

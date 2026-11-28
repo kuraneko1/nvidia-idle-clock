@@ -66,6 +66,11 @@ jobs:
             echo "tests/run.sh not present yet - skipping"
           fi
 
+      - name: Run z170 guard tests
+        run: |
+          # Host-specific nvidia-smi guard (docs/z170-v100.ja.md); the tests
+          # mock every nvidia-smi call.
+          python3 -m unittest -v test_z170_guard_nvidia_smi
       - name: Run nvidia-idle-clockctl tests
         run: |
           # --apply runs as uid 0 in a bwrap user namespace and the interactive

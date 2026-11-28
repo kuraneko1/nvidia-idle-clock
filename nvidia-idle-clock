@@ -204,12 +204,17 @@ is_uint() { case "$1" in '' | *[!0-9]*) return 1 ;; esac; return 0; }
 # Reject anything that is not plain decimal ("10%", "30s", "-1", " 1"), and cap
 # the digit count so bash arithmetic cannot overflow on absurd input. This is
 # what kept `UTIL_THRESHOLD=10%` from turning every sample into "idle" (issue #3).
+# The accepted value is stored back without leading zeros: `[ -lt ]` compares
+# in decimal, but $(( )) reads 010 as octal 8 and fails on 08/09 ("value too
+# great for base"), so IDLE_SECONDS=09 passed this check and then killed the
+# daemon on its first sample.
 need_uint() { # name value min max
   local name="$1" value="$2" min="$3" max="$4"
   is_uint "$value" || die_config "$name" "$value" "not a non-negative integer"
   if [ "${#value}" -gt 9 ] || [ "$value" -lt "$min" ] || [ "$value" -gt "$max" ]; then
     die_config "$name" "$value" "out of range ${min}..${max}"
   fi
+  printf -v "$name" '%s' "$(( 10#$value ))"
 }
 
 # A GPU selector is an index or a UUID. Validated per element: the old
